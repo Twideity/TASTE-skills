@@ -10,7 +10,7 @@ from typing import Any
 
 from .channels.registry import canonical as canonical_channel
 from .fulltext import acquire_many
-from .metadata import clean, deduplicate, fetch_source, migrate_metadata_caches, paper_identity, validate_plan
+from .metadata import clean, deduplicate, fetch_source, paper_identity, validate_plan
 from .channels.runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError
 from .reading_artifacts import READ_CONTRACT_VERSION
 from .storage import now_iso, read_json, require_run, run_lock, stable_hash, update_run, write_json, write_text
@@ -106,7 +106,6 @@ def _metadata_coverage_notices(receipts: list[dict[str, Any]]) -> list[dict[str,
 
 
 def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
-    migrate_metadata_caches()
     plan = validate_plan(read_json(plan_path, {}))
     continuation = read_json(directory / "continuation.json", {})
     inherited = continuation.get("inherited_workflow_settings") if isinstance(continuation, dict) else {}
@@ -168,7 +167,7 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
                 "authoritative_empty": source_status == "authoritative_empty",
             }
             if source_status == "authoritative_empty":
-                warning = f"Source {index} is authoritatively empty: {str(root)[:500]}"
+                warning = ""
             elif source_status == "incomplete":
                 warning = f"Source {index} catalog is incomplete: {str(root)[:500]}"
             else:
@@ -197,7 +196,17 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
     all_rows = [paper for index in range(1, len(sources) + 1) for paper in papers_by_index.get(index, [])]
     papers = deduplicate(all_rows)
     coverage_notices = _metadata_coverage_notices(receipts)
-    status = "complete" if papers and not warnings else "complete_with_gaps" if papers else "blocked"
+    all_sources_resolved = all(
+        clean(row.get("status")).lower() in {"complete", "authoritative_empty"}
+        for row in receipts
+    )
+    status = (
+        "complete"
+        if all_sources_resolved and not warnings
+        else "complete_with_gaps"
+        if papers
+        else "blocked"
+    )
     payload = {
         "schema_version": 1,
         "run_id": directory.name,
@@ -219,7 +228,7 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
     update_run(
         directory,
         stage=stage,
-        status="active" if papers else "blocked",
+        status="active" if status == "complete" or papers else "blocked",
         counts={"sources": len(sources), "completed_sources": len(sources), "raw_papers": len(all_rows), "metadata_papers": len(papers)},
         warnings=warnings,
         coverage_notices=coverage_notices,
@@ -842,7 +851,7 @@ def finish_stage(run_dir: Path, stage: str) -> dict[str, Any]:
     if stage_name == "metadata":
         artifact = read_json(directory / "metadata.json", {})
         count = len(artifact.get("papers") or [])
-        valid = artifact.get("status") == "complete" and count > 0
+        valid = artifact.get("status") == "complete"
     elif stage_name == "shortlist":
         artifact = read_json(directory / "shortlist.json", {})
         metadata = read_json(directory / "metadata.json", {})

@@ -42,7 +42,9 @@ def clean_abstract(value: Any) -> str:
 
 def abstract_is_real(value: Any) -> bool:
     text = clean_abstract(value)
-    if len(text) < 50 or len(re.findall(r"\b[\w'-]+\b", text, re.UNICODE)) < 8:
+    lexical_words = len(re.findall(r"\b[\w'-]+\b", text, re.UNICODE))
+    cjk_chars = len(re.findall(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]", text))
+    if len(text) < 50 or (lexical_words < 8 and cjk_chars < 30):
         return False
     lower = text.lower()
     if _ABSTRACT_PLACEHOLDER_RE.fullmatch(text):

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
+from urllib.parse import urljoin
 
 import fitz
+from bs4 import BeautifulSoup
 
 from ..http import get, receipt
 
@@ -32,6 +35,51 @@ def explicit_pdf(paper: dict[str, Any], kind: str, source: str) -> list[dict[str
         for url in dict.fromkeys(urls)
         if url.startswith("http")
     ]
+
+
+def _metadata_value(soup: BeautifulSoup, *names: str) -> str:
+    for name in names:
+        node = soup.find("meta", attrs={"name": name}) or soup.find("meta", attrs={"property": name})
+        if node and clean(node.get("content")):
+            return clean(node.get("content"))
+    return ""
+
+
+def metadata_authors(soup: BeautifulSoup) -> list[str]:
+    values = [clean(node.get("content")) for node in soup.find_all("meta", attrs={"name": "citation_author"})]
+    if any(values):
+        return [value for value in values if value]
+    value = _metadata_value(soup, "dc.creator", "author")
+    parsed = [clean(part) for part in re.split(r"\s*(?:;|,\s+and\s+)\s*", value) if clean(part)]
+    if parsed:
+        return parsed
+    for node in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            payload = json.loads(node.string or node.get_text() or "null")
+        except (TypeError, ValueError):
+            continue
+        for item in payload if isinstance(payload, list) else [payload]:
+            if not isinstance(item, dict):
+                continue
+            authors = item.get("author") or item.get("creator") or []
+            authors = authors if isinstance(authors, list) else [authors]
+            names = [clean(author.get("name") if isinstance(author, dict) else author) for author in authors]
+            if any(names):
+                return [name for name in names if name]
+    organizers = soup.select_one(".event-organizers")
+    return [clean(part) for part in re.split(r"\s*[\u22c5\u00b7;]\s*", organizers.get_text(" ", strip=True)) if clean(part)] if organizers else []
+
+
+def metadata_pdf(soup: BeautifulSoup, base: str) -> str:
+    value = _metadata_value(soup, "citation_pdf_url")
+    if value:
+        return urljoin(base, value)
+    for node in soup.find_all("a", href=True):
+        href = str(node.get("href") or "")
+        label = clean(node.get_text(" ", strip=True)).lower()
+        if re.search(r"\.pdf(?:$|[?#])", href, re.I) or label in {"pdf", "paper", "download pdf"}:
+            return urljoin(base, href)
+    return ""
 
 
 def match_urls(pattern: str, blob: str, build) -> list[str]:

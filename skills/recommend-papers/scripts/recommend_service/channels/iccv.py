@@ -5,14 +5,15 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from .base import Channel
 from .conference_common import complete_abstract_catalog
-from .runtime import catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
-from .shared import explicit_pdf, values_blob
+from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
+from .shared import explicit_pdf, official_pdf_abstract, values_blob
 from ..http import receipt
 ID = "iccv"; SOURCE = "CVF Open Access"
 
 def _detail(row):
     r=response(row["url"],timeout=45); s=BeautifulSoup(r.text,"html.parser")
     node=s.select_one("#abstract"); row["abstract"]=clean(node.get_text(" ",strip=True) if node else "")
+    if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_cvf_pdf")
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 
 def fetch_metadata(spec):
@@ -21,8 +22,8 @@ def fetch_metadata(spec):
     for node in s.select("dt.ptitle a[href], dt a[href]"):
         title=clean(node.get_text(" ",strip=True)); url=urljoin(list_url,str(node.get("href") or ""))
         if url in discovered: continue
-        discovered.add(url)
         if not looks_like_title(title): continue
+        discovered.add(url)
         seen.add(url); parent=node.find_parent("dt"); authors=[]; pdf=""
         for sibling in parent.find_next_siblings(["dd","dt"]) if parent else []:
             if sibling.name=="dt": break

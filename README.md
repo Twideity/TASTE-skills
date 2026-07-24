@@ -140,7 +140,7 @@ Chinese instructions such as `本次对话不要使用 Claude 精读，全部改
 ## Workflow
 
 1. `doctor` verifies the Python version, dependencies, private paths, OpenReview mode, and backend health.
-2. `migrate-metadata-cache` normalizes cache layout and removes legacy or unproven cache artifacts.
+2. When explicitly needed for legacy-layout maintenance, `migrate-metadata-cache` moves unaccepted artifacts to recoverable external quarantine; ordinary research skips this global command.
 3. `init-run` creates one persistent run; follow-ups may pass a parent run, research mode, and new question.
 4. Codex interprets the research request, resolves dates and channels, and writes `plan.json`.
 5. `metadata` exhaustively acquires or reuses metadata and writes one receipt per source plus `metadata.json`.
@@ -168,6 +168,8 @@ ${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
     ├── arxiv-staging/
     ├── biorxiv-staging/
     ├── http/
+    ├── metadata-cache-migrations/
+    ├── metadata-cache-quarantine/
     └── metadata-cache-migration.json
 ```
 
@@ -370,7 +372,7 @@ PowerShell中使用`& $python $service cache-status`。
 ## 完整工作流程
 
 1. `doctor` 检查Python版本、依赖、外部存储路径、OpenReview访问模式和后端健康状态。
-2. `migrate-metadata-cache` 统一缓存布局并删除旧式或没有完整性证明的缓存。
+2. 仅在明确需要维护旧缓存布局时运行 `migrate-metadata-cache`；未通过新契约的产物会移到仓库外的可恢复隔离区，普通研究不会执行这一全局命令。
 3. `init-run` 在XDG state目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
 4. Codex理解研究要求，确定日期、主题、渠道和会议年份，并写入`plan.json`。
 5. `metadata` 通过每个渠道唯一的正式路径全量抓取或复用元数据，生成逐来源回执和 `metadata.json`。
@@ -398,6 +400,8 @@ ${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
     ├── arxiv-staging/
     ├── biorxiv-staging/
     ├── http/
+    ├── metadata-cache-migrations/
+    ├── metadata-cache-quarantine/
     └── metadata-cache-migration.json
 ```
 

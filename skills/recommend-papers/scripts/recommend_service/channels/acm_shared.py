@@ -2,8 +2,9 @@ from __future__ import annotations
 
 """TASTE-derived ACM-family title-pool and exact-identity enrichment engine.
 
-Only KDD, SIGIR, CIKM and WWW may import this module.  Other conference channels
-own their complete metadata logic in their own module.
+KDD, SIGIR, CIKM, and WWW use its ACM catalog path. Its exact-identity
+enrichment utility is also reusable by another production adapter when an
+official pre-proceedings catalog has a real abstract gap.
 """
 
 import hashlib
@@ -22,7 +23,8 @@ from bs4 import BeautifulSoup
 import fitz
 from filelock import FileLock
 
-from .runtime import finish, worker_count
+from .runtime import IncompleteCatalogError, finish, worker_count
+from .shared import metadata_authors, metadata_pdf
 from ..http import bounded_request_policy, cooldown_remaining, get, post, receipt
 from ..storage import DATA_ROOT, METADATA_CACHE_ROOT, read_json, write_json
 
@@ -111,49 +113,6 @@ def _abstract_from_soup(soup: BeautifulSoup) -> str:
     return ""
 
 
-def _authors_from_soup(soup: BeautifulSoup) -> list[str]:
-    values = [clean(node.get("content")) for node in soup.find_all("meta", attrs={"name": "citation_author"})]
-    if values:
-        return [value for value in values if value]
-    value = _meta(soup, "dc.creator", "author")
-    parsed = [clean(part) for part in re.split(r"\s*(?:;|,\s+and\s+)\s*", value) if clean(part)]
-    if parsed:
-        return parsed
-    # ICML/ECCV virtual pages publish authoritative authors in schema.org
-    # CreativeWork JSON-LD rather than citation meta tags.
-    for node in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        try:
-            payload = json.loads(node.string or node.get_text() or "null")
-        except (TypeError, ValueError):
-            continue
-        candidates = payload if isinstance(payload, list) else [payload]
-        for item in candidates:
-            if not isinstance(item, dict):
-                continue
-            authors = item.get("author") or item.get("creator") or []
-            authors = authors if isinstance(authors, list) else [authors]
-            names = [clean(author.get("name") if isinstance(author, dict) else author) for author in authors]
-            names = [name for name in names if name]
-            if names:
-                return names
-    organizers = soup.select_one(".event-organizers")
-    if organizers:
-        return [clean(part) for part in re.split(r"\s*[⋅·;]\s*", organizers.get_text(" ", strip=True)) if clean(part)]
-    return []
-
-
-def _pdf_from_soup(soup: BeautifulSoup, base: str) -> str:
-    value = _meta(soup, "citation_pdf_url")
-    if value:
-        return urljoin(base, value)
-    for node in soup.find_all("a", href=True):
-        href = str(node.get("href") or "")
-        label = clean(node.get_text(" ", strip=True)).lower()
-        if re.search(r"\.pdf(?:$|[?#])", href, re.I) or label in {"pdf", "paper", "download pdf"}:
-            return urljoin(base, href)
-    return ""
-
-
 def _doi_from_soup(soup: BeautifulSoup) -> str:
     value = _meta(soup, "citation_doi", "dc.identifier")
     match = re.search(r"10\.\d{4,9}/[^\s<>]+", value, re.I)
@@ -192,8 +151,8 @@ def _enrich_detail(row: dict[str, Any]) -> dict[str, Any]:
         response = _response(url)
         soup = BeautifulSoup(response.text, "html.parser")
         row["abstract"] = clean(row.get("abstract")) or _abstract_from_soup(soup)
-        row["authors"] = row.get("authors") or _authors_from_soup(soup)
-        row["pdf_url"] = clean(row.get("pdf_url")) or _pdf_from_soup(soup, url)
+        row["authors"] = row.get("authors") or metadata_authors(soup)
+        row["pdf_url"] = clean(row.get("pdf_url")) or metadata_pdf(soup, url)
         identifiers = row.setdefault("identifiers", {})
         identifiers["doi"] = clean(identifiers.get("doi")) or _doi_from_soup(soup)
         row.setdefault("metadata", {})["detail_receipt"] = receipt(response)
@@ -452,6 +411,11 @@ def _indexed_enrich(row: dict[str, Any], *, allow_remote_arxiv: bool = True) -> 
     # One throttled index must not hold a complete venue run for 22.5 minutes.
     with bounded_request_policy(max_attempts=2, max_wait_seconds=15.0):
         return _indexed_enrich_once(row, allow_remote_arxiv=allow_remote_arxiv)
+
+
+def exact_identity_enrich(row: dict[str, Any], *, allow_remote_arxiv: bool = True) -> dict[str, Any]:
+    """Fill a real abstract only after an exact title/DOI identity match."""
+    return _indexed_enrich(row, allow_remote_arxiv=allow_remote_arxiv)
 
 
 def _batch_local_arxiv_enrich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1079,8 +1043,7 @@ def _dblp_year_xml_urls(venue_id: str, year: int) -> tuple[list[str], list[dict[
     try:
         response = _response(index_url, timeout=90)
         urls = _dblp_xml_urls_from_index(response.text, response.url, venue_id, year)
-        if urls:
-            return urls, [receipt(response)]
+        return urls, [receipt(response)]
     except Exception:
         pass
     # Retain a deterministic fallback for temporary index-page failures.  The
@@ -1115,11 +1078,17 @@ def _official_acm_title_seed(venue_id: str, year: int) -> tuple[list[dict[str, A
         ]
     rows: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
+    status_codes: list[int] = []
     seen: set[str] = set()
     venue = DBLP_TEMPLATES[venue_id][0]
     for url in urls:
         try:
-            response = _response(url, timeout=60)
+            response = get(url, timeout=60)
+            status_codes.append(response.status_code)
+            if response.status_code == 404:
+                receipts.append(receipt(response))
+                continue
+            response.raise_for_status()
         except Exception:
             continue
         receipts.append(receipt(response))
@@ -1182,6 +1151,8 @@ def _official_acm_title_seed(venue_id: str, year: int) -> tuple[list[dict[str, A
             rows.append({"title": title, "abstract": "", "authors": authors, "published": f"{year}-01-01", "year": year, "url": detail_url, "pdf_url": "", "venue": venue, "categories": [], "identifiers": {"doi": doi_match.group(0) if doi_match else ""}, "metadata": {"official_accepted_source": url}})
         if rows:
             break
+    if venue_id == "cikm" and status_codes and len(status_codes) == len(urls) and all(code == 404 for code in status_codes):
+        raise AuthoritativeEmptyCatalog(f"CIKM has no published official catalog for {year}")
     return rows, receipts
 
 
@@ -1385,6 +1356,10 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
         official_rows, official_receipts = sigir_program_rows, sigir_program_receipts
     else:
         official_rows, official_receipts = _official_acm_title_seed(venue_id, year)
+    if venue_id == "cikm" and not urls and not official_rows and len(official_receipts) < 3:
+        raise IncompleteCatalogError(
+            f"CIKM official catalog routes were not exhaustively reachable and DBLP has no {year} entry"
+        )
     rows = []
     requests = [*index_receipts, *official_receipts]
     seen = set()

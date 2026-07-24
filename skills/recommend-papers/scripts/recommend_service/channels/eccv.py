@@ -5,20 +5,28 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from .base import Channel
 from .conference_common import complete_abstract_catalog
-from .runtime import catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
-from .shared import explicit_pdf, values_blob
+from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
+from .shared import explicit_pdf, metadata_authors, metadata_pdf, official_pdf_abstract, values_blob
 from ..http import receipt
 ID="eccv"; SOURCE="ECVA"
 def _marker(text):
-    pos=text.lower().find("abstract")
-    if pos<0:return ""
-    body=text[pos+8:]; stops=[body.lower().find(x) for x in ("video","poster","chat","bibtex")]; stops=[x for x in stops if x>=0]
-    return clean(body[:min(stops)] if stops else body)
+    lines=[clean(line) for line in text.splitlines() if clean(line)]; body=[]; started=False
+    for line in lines:
+        lower=line.lower()
+        if not started:
+            if lower=="abstract": started=True
+            elif lower.startswith("abstract:"):
+                started=True; remainder=clean(line.split(":",1)[1]); body.extend([remainder] if remainder else [])
+            continue
+        if lower in {"video","poster","chat","bibtex"}: break
+        body.append(line)
+    return clean(" ".join(body))
 def _detail(row):
     r=response(row["url"],timeout=30); s=BeautifulSoup(r.text,"html.parser")
     meta=s.find("meta",attrs={"name":"citation_abstract"}); row["abstract"]=clean(meta.get("content")) if meta else _marker(s.get_text("\n",strip=True))
-    row["authors"]=[clean(x.get("content")) for x in s.find_all("meta",attrs={"name":"citation_author"}) if clean(x.get("content"))]
-    pdf=s.find("meta",attrs={"name":"citation_pdf_url"}); row["pdf_url"]=urljoin(r.url,clean(pdf.get("content"))) if pdf else row.get("pdf_url","")
+    row["authors"]=metadata_authors(s)
+    row["pdf_url"]=metadata_pdf(s,r.url) or row.get("pdf_url","")
+    if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_eccv_pdf")
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 def fetch_metadata(spec):
     year=int(spec["years"][0])
@@ -27,8 +35,8 @@ def fetch_metadata(spec):
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
         if not ("/poster/" in href or "/paper/" in href) or url in discovered:continue
-        discovered.add(url)
         if not looks_like_title(title):continue
+        discovered.add(url)
         seen.add(url); rows.append({"title":title,"abstract":"","authors":[],"published":f"{year}-01-01","year":year,"url":url,"pdf_url":"","venue":"ECCV","categories":[],"identifiers":{},"metadata":{"official_index":list_url}})
     checkpointed_details(spec,rows,adapter="eccv_virtual",enrich=_detail,workers=worker_count(spec,16))
     return finish(spec,rows,adapter="eccv_virtual",requests=[receipt(r)],proof="official_ecva_index_exhausted_and_all_details_enriched",discovered_count=len(discovered))

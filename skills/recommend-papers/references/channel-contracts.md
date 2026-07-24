@@ -33,6 +33,13 @@ closed days from provisional current-day shards. Full-text caches are
 channel-qualified, hashed and acquisition-contract-versioned under
 `fulltext/<channel>/<identity-hash>/`.
 
+Apply these gates only when the owning channel is selected or during an
+explicit global maintenance command. A missing field from an older receipt is
+enough to reject reuse but is not evidence that the papers are bad. Leave that
+cache in place during normal acquisition; publish a replacement only after a
+fresh crawl succeeds. Explicit migration moves rejected artifacts to external
+state quarantine with the validator audit and never deletes them.
+
 Source concurrency is channel-owned. Independent channels may run together;
 OpenReview shares one process-safe slot by default with a hard ceiling of three,
 ACM-family metadata is challenge-aware and serial at the service gate, and

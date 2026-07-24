@@ -19,6 +19,7 @@ from .storage import (
     METADATA_CACHE_ROOT,
     now_iso,
     read_json,
+    safe_write_target,
     stable_hash,
     write_json,
 )
@@ -633,8 +634,6 @@ def venue_metadata_audit(rows: list[dict[str, Any]], *, require_official_categor
         and not malformed
         and unique == count
         and titled == count
-        and authored / count >= 0.95
-        and linked / count >= 0.95
     )
     complete = complete and abstracted == count
     if require_official_categories:
@@ -937,7 +936,7 @@ def _move_preserving(path: Path, destination: Path) -> dict[str, Any]:
             path.unlink()
             return {"source": str(path), "destination": str(final), "sha256": source_hash, "action": "deduplicated"}
         final = destination.with_name(f"{destination.stem}.{source_hash[:12]}{destination.suffix}")
-    os.replace(path, final)
+    shutil.move(str(path), str(final))
     return {"source": str(path), "destination": str(final), "sha256": source_hash, "action": "moved"}
 
 
@@ -948,6 +947,27 @@ def metadata_cache_inventory() -> dict[str, Any]:
     arxiv_days = [path for path in (METADATA_CACHE_ROOT / "arxiv").glob("*/*.json") if path.parent.name != ".staging"]
     biorxiv_days = [path for path in (METADATA_CACHE_ROOT / "biorxiv").glob("*.json") if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.json", path.name)]
     legacy_files = list(legacy_finding.glob("*.json")) if legacy_finding.is_dir() else []
+    legacy_metadata_namespaces = [
+        path
+        for name in (
+            "sources", "conference", "imports", "generic", "crossref",
+            "openalex", "europepmc", "journal", "nature", "science",
+        )
+        if (path := METADATA_CACHE_ROOT / name).exists()
+    ]
+    legacy_internal_paths = [
+        path
+        for path in (
+            METADATA_CACHE_ROOT / "arxiv" / ".staging",
+            METADATA_CACHE_ROOT / "biorxiv" / ".staging",
+            METADATA_CACHE_ROOT / ".state",
+            FULLTEXT_CACHE_ROOT / "_aliases",
+        )
+        if path.exists()
+    ]
+    top_level_directories = sorted(
+        path.name for path in METADATA_CACHE_ROOT.parent.iterdir() if path.is_dir()
+    ) if METADATA_CACHE_ROOT.parent.is_dir() else []
     return {
         "authoritative_root": str(METADATA_CACHE_ROOT),
         "source_cache_files": len(source_files),
@@ -956,8 +976,16 @@ def metadata_cache_inventory() -> dict[str, Any]:
         "legacy_flat_files": len(flat),
         "legacy_finding_files": len(legacy_files),
         "legacy_finding_path": str(legacy_finding),
-        "top_level_directories": sorted(path.name for path in METADATA_CACHE_ROOT.parent.iterdir() if path.is_dir()) if METADATA_CACHE_ROOT.parent.is_dir() else [],
-        "unified": not flat and not legacy_files and set(path.name for path in METADATA_CACHE_ROOT.parent.iterdir() if path.is_dir()) <= {"fulltext", "metadata"},
+        "legacy_metadata_namespaces": [str(path) for path in legacy_metadata_namespaces],
+        "legacy_internal_paths": [str(path) for path in legacy_internal_paths],
+        "top_level_directories": top_level_directories,
+        "unified": (
+            not flat
+            and not legacy_files
+            and not legacy_metadata_namespaces
+            and not legacy_internal_paths
+            and set(top_level_directories) <= {"fulltext", "metadata"}
+        ),
     }
 
 
@@ -996,20 +1024,102 @@ def _recover_conference_caches_from_runs() -> list[dict[str, Any]]:
     return recovered
 
 
+def _quarantine_preserving(
+    path: Path,
+    quarantine_root: Path,
+    *,
+    reason: str,
+    audit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Move an unusable legacy artifact out of the cache without deleting it."""
+    try:
+        relative = path.resolve(strict=False).relative_to(METADATA_CACHE_ROOT.parent.resolve(strict=False))
+    except ValueError:
+        relative = Path("external") / path.name
+    destination = quarantine_root / relative
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        suffix = stable_hash({"source": str(path), "reason": reason})[:12]
+        destination = destination.with_name(f"{destination.name}.{suffix}")
+    source = str(path)
+    if path.is_dir():
+        shutil.move(str(path), str(destination))
+        action = "quarantined_directory"
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(destination))
+        action = "quarantined_file"
+    return {
+        "source": source,
+        "destination": str(destination),
+        "action": action,
+        "reason": reason,
+        **({"audit": audit} if audit else {}),
+    }
+
+
+def _prune_empty(path: Path, stop: Path) -> None:
+    current = path
+    while current != stop and current.is_dir():
+        try:
+            current.rmdir()
+        except OSError:
+            break
+        current = current.parent
+
+
+def _prune_empty_tree(root: Path, stop: Path) -> None:
+    if not root.is_dir():
+        return
+    directories = sorted(
+        (path for path in root.rglob("*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    )
+    for directory in directories:
+        _prune_empty(directory, stop)
+    _prune_empty(root, stop)
+
+
 def migrate_metadata_caches() -> dict[str, Any]:
+    """Explicit, recoverable maintenance for legacy cache layouts.
+
+    Normal metadata acquisition never calls this function.  Validation failures
+    are quarantined with their audit instead of being treated as permission to
+    destroy scientific data.
+    """
     METADATA_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    migration_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    quarantine_root = safe_write_target(
+        DATA_ROOT / "state" / "metadata-cache-quarantine" / migration_id
+    )
     moves: list[dict[str, Any]] = []
-    removed_invalid_conference_caches: list[str] = []
-    removed_unsupported_metadata_namespaces: list[str] = []
-    removed_legacy_fulltext_aliases: list[str] = []
+    quarantined: list[dict[str, Any]] = []
+
+    def quarantine(path: Path, reason: str, audit: dict[str, Any] | None = None) -> None:
+        if path.exists():
+            quarantined.append(
+                _quarantine_preserving(path, quarantine_root, reason=reason, audit=audit)
+            )
+
     for path in sorted(METADATA_CACHE_ROOT.glob("*.json")):
         if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
             continue
         payload = read_json(path, {})
-        source = payload.get("source") if isinstance(payload, dict) else {}
-        kind = clean(source.get("type")).lower() if isinstance(source, dict) else ""
-        destination = _source_cache_path(source if isinstance(source, dict) else {}, path.stem)
-        moves.append(_move_preserving(path, destination))
+        source = payload.get("source") if isinstance(payload, dict) and isinstance(payload.get("source"), dict) else {}
+        if clean(source.get("type")).lower() != "venue":
+            quarantine(path, "legacy_aggregate_cache_is_not_an_authoritative_channel_shard")
+            continue
+        try:
+            channel = channel_for_spec(source)
+            valid, audit = channel.validate_cache(payload, source)
+        except (KeyError, TypeError, ValueError) as exc:
+            valid, audit = False, {"reason": "cache_contract_error", "error_type": type(exc).__name__}
+        if valid:
+            moves.append(_move_preserving(path, channel.metadata_cache_path(source)))
+        else:
+            quarantine(path, "legacy_conference_cache_failed_current_contract", audit)
+
     sources_root = METADATA_CACHE_ROOT / "sources"
     if sources_root.is_dir():
         venue_groups: dict[tuple[str, int], list[tuple[Path, dict[str, Any]]]] = {}
@@ -1020,39 +1130,44 @@ def migrate_metadata_caches() -> dict[str, Any]:
             if kind == "venue" and len(source.get("years") or []) == 1:
                 venue_groups.setdefault((clean(source.get("venue_id") or source.get("venue")).lower(), int(source["years"][0])), []).append((path, payload))
             else:
-                moves.append(_move_preserving(path, _source_cache_path(source, path.stem)))
+                quarantine(path, "legacy_sources_entry_is_not_a_registered_conference_cache")
         for (venue, year), candidates in venue_groups.items():
-            complete = [
-                (path, payload)
-                for path, payload in candidates
-                if _complete_conference_cache(payload, payload.get("source") if isinstance(payload.get("source"), dict) else {})[0]
-            ]
+            checked = []
+            for path, payload in candidates:
+                source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+                complete, audit = _complete_conference_cache(payload, source)
+                checked.append((path, payload, complete, audit))
+            complete = [(path, payload) for path, payload, valid, _ in checked if valid]
             if not complete:
-                for path, _ in candidates:
-                    path.unlink()
+                for path, _, _, audit in checked:
+                    quarantine(path, "legacy_conference_cache_failed_current_contract", audit)
                 continue
             winner, payload = max(complete, key=lambda item: (str(item[1].get("fetched_at") or ""), len(item[1].get("papers") or [])))
             source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
             channel = channel_for_spec(source)
-            payload["schema_version"] = channel.metadata_schema
-            payload["channel"] = channel.id
-            write_json(winner, payload)
             moves.append(_move_preserving(winner, channel.metadata_cache_path(source)))
-            for path, _ in candidates:
+            for path, _, valid, audit in checked:
                 if path.exists():
-                    path.unlink()
+                    quarantine(
+                        path,
+                        "duplicate_valid_conference_cache" if valid else "legacy_conference_cache_failed_current_contract",
+                        audit,
+                    )
+        _prune_empty_tree(sources_root, METADATA_CACHE_ROOT)
+
     legacy_finding = METADATA_CACHE_ROOT.parent / "finding-runtime" / "cache" / "finding_cache"
     if legacy_finding.is_dir():
-        for path in sorted(legacy_finding.glob("*.json")):
-            path.unlink()
+        quarantine(METADATA_CACHE_ROOT.parent / "finding-runtime", "legacy_finding_cache_is_not_authoritative")
+
     old_http = METADATA_CACHE_ROOT.parent / "http-state"
     if old_http.is_dir():
         for path in old_http.glob("*.json"):
             service = path.stem
-            moves.append(_move_preserving(path, METADATA_CACHE_ROOT / ".state" / "http" / f"{service}.json"))
+            moves.append(_move_preserving(path, DATA_ROOT / "state" / "http" / f"{service}.json"))
+        _prune_empty(old_http, METADATA_CACHE_ROOT.parent)
     for path in list(METADATA_CACHE_ROOT.glob("*/.http-state*.json")):
         label = path.parent.name + ("-" + path.stem.split(".http-state", 1)[-1].lstrip(".") if path.stem != ".http-state" else "")
-        moves.append(_move_preserving(path, METADATA_CACHE_ROOT / ".state" / "http" / f"{label}.json"))
+        moves.append(_move_preserving(path, DATA_ROOT / "state" / "http" / f"{label}.json"))
     for directory in [
         path
         for path in METADATA_CACHE_ROOT.iterdir()
@@ -1062,76 +1177,83 @@ def migrate_metadata_caches() -> dict[str, Any]:
             "journal", "nature", "science",
         }
     ]:
-        removed_unsupported_metadata_namespaces.append(str(directory))
-        shutil.rmtree(directory)
+        quarantine(directory, "unsupported_metadata_namespace")
+
     conference_root = METADATA_CACHE_ROOT / "conference"
     for path in conference_root.glob("*/*.json") if conference_root.is_dir() else []:
         payload = read_json(path, {})
         source = payload.get("source") if isinstance(payload, dict) and isinstance(payload.get("source"), dict) else {}
         try:
             channel = channel_for_spec(source)
-        except KeyError:
-            removed_invalid_conference_caches.append(str(path))
-            path.unlink()
+            valid, audit = channel.validate_cache(payload, source)
+        except (KeyError, TypeError, ValueError) as exc:
+            valid, audit = False, {"reason": "cache_contract_error", "error_type": type(exc).__name__}
+        if not valid:
+            quarantine(path, "legacy_conference_cache_failed_current_contract", audit)
             continue
-        if not _complete_conference_cache(payload, source)[0]:
-            removed_invalid_conference_caches.append(str(path))
-            path.unlink()
-            continue
-        payload["schema_version"] = channel.metadata_schema
-        payload["channel"] = channel.id
-        write_json(path, payload)
         moves.append(_move_preserving(path, channel.metadata_cache_path(source)))
     if conference_root.is_dir():
-        shutil.rmtree(conference_root)
+        _prune_empty_tree(conference_root, METADATA_CACHE_ROOT)
+
     for entry in catalog_entries():
         channel = channel_for_spec({"type": "venue", "venue_id": entry["id"]})
         channel_root = METADATA_CACHE_ROOT / entry["id"]
         for path in channel_root.glob("*.json") if channel_root.is_dir() else []:
             payload = read_json(path, {})
             source = payload.get("source") if isinstance(payload, dict) and isinstance(payload.get("source"), dict) else {}
-            valid = False
             try:
+                contract_valid, audit = channel.validate_cache(payload, source)
                 valid = (
                     path.stem == str(int((source.get("years") or [0])[0]))
-                    and channel.validate_cache(payload, source)[0]
+                    and contract_valid
                 )
-            except (KeyError, TypeError, ValueError):
-                valid = False
+            except (KeyError, TypeError, ValueError) as exc:
+                valid, audit = False, {"reason": "cache_contract_error", "error_type": type(exc).__name__}
             if not valid:
-                removed_invalid_conference_caches.append(str(path))
-                path.unlink()
+                quarantine(path, "canonical_conference_cache_failed_current_contract", audit)
+
+    today = date.today().isoformat()
+    for path in (METADATA_CACHE_ROOT / "arxiv").glob("*/*.json") if (METADATA_CACHE_ROOT / "arxiv").is_dir() else []:
+        category, day = path.parent.name, path.stem
+        payload = read_json(path, {})
+        temporal_ok = (
+            payload.get("complete") is True and payload.get("provisional") is not True
+            if day < today
+            else payload.get("complete") is False and payload.get("provisional") is True
+        )
+        if not _preprint_shard_valid(payload, source="arxiv", day=day, category=category) or not temporal_ok:
+            quarantine(path, "arxiv_day_shard_failed_current_contract")
+
     for path in (METADATA_CACHE_ROOT / "biorxiv").glob("*.json") if (METADATA_CACHE_ROOT / "biorxiv").is_dir() else []:
         payload = read_json(path, {})
         is_daily = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}\.json", path.name))
-        if not is_daily or not isinstance(payload, dict) or payload.get("schema_version") != 2 or payload.get("exhausted") is not True or payload.get("truncated") is not False or not payload.get("exhaustion_proof"):
-            path.unlink()
-    for extra in (METADATA_CACHE_ROOT / "imports", sources_root, METADATA_CACHE_ROOT.parent / "finding-runtime", old_http):
-        if extra.exists():
-            shutil.rmtree(extra)
+        temporal_ok = (
+            payload.get("complete") is True and payload.get("provisional") is not True
+            if path.stem < today
+            else payload.get("complete") is False and payload.get("provisional") is True
+        )
+        valid = (
+            is_daily
+            and _preprint_shard_valid(payload, source="biorxiv", day=path.stem)
+            and payload.get("exhausted") is True
+            and payload.get("truncated") is False
+            and bool(payload.get("exhaustion_proof"))
+            and temporal_ok
+        )
+        if not valid:
+            quarantine(path, "biorxiv_day_shard_failed_current_contract")
+
+    imports_root = METADATA_CACHE_ROOT / "imports"
+    if imports_root.exists():
+        quarantine(imports_root, "legacy_import_cache_is_not_authoritative")
     for junk in METADATA_CACHE_ROOT.glob("**/.DS_Store"):
         junk.unlink()
     legacy_arxiv_staging = METADATA_CACHE_ROOT / "arxiv" / ".staging"
     if legacy_arxiv_staging.exists():
-        shutil.rmtree(legacy_arxiv_staging)
+        quarantine(legacy_arxiv_staging, "legacy_arxiv_staging_location")
     legacy_biorxiv_staging = METADATA_CACHE_ROOT / "biorxiv" / ".staging"
     if legacy_biorxiv_staging.exists():
-        shutil.rmtree(legacy_biorxiv_staging)
-    today = date.today().isoformat()
-    for path in (METADATA_CACHE_ROOT / "arxiv").glob("*/*.json"):
-        if path.stem < today:
-            continue
-        payload = read_json(path, {})
-        if isinstance(payload, dict):
-            payload.update({"complete": False, "provisional": True, "temporal_status": "open_current_or_future_day"})
-            write_json(path, payload)
-    for path in (METADATA_CACHE_ROOT / "biorxiv").glob("*.json"):
-        if path.stem < today:
-            continue
-        payload = read_json(path, {})
-        if isinstance(payload, dict):
-            payload.update({"complete": False, "provisional": True, "temporal_status": "open_current_or_future_day"})
-            write_json(path, payload)
+        quarantine(legacy_biorxiv_staging, "legacy_biorxiv_staging_location")
     for junk in (METADATA_CACHE_ROOT / "migration-manifest.json", METADATA_CACHE_ROOT.parent / ".DS_Store"):
         if junk.is_file():
             junk.unlink()
@@ -1140,29 +1262,30 @@ def migrate_metadata_caches() -> dict[str, Any]:
         for path in old_internal_state.glob("*.json"):
             moves.append(_move_preserving(path, DATA_ROOT / "state" / "http" / path.name))
     if (METADATA_CACHE_ROOT / ".state").exists():
-        shutil.rmtree(METADATA_CACHE_ROOT / ".state")
+        quarantine(METADATA_CACHE_ROOT / ".state", "legacy_internal_state_location")
     legacy_fulltext_aliases = FULLTEXT_CACHE_ROOT / "_aliases"
     if legacy_fulltext_aliases.is_dir():
-        removed_legacy_fulltext_aliases.append(str(legacy_fulltext_aliases))
-        shutil.rmtree(legacy_fulltext_aliases)
+        quarantine(legacy_fulltext_aliases, "legacy_cross_channel_fulltext_aliases")
     recovered = _recover_conference_caches_from_runs()
-    manifest_path = DATA_ROOT / "state" / "metadata-cache-migration.json"
-    write_json(manifest_path, {
-        "schema_version": 2,
+    manifest = {
+        "schema_version": 3,
+        "migration_id": migration_id,
         "migrated_at": now_iso(),
         "moves": moves,
-        "removed_invalid_conference_caches": removed_invalid_conference_caches,
-        "removed_unsupported_metadata_namespaces": removed_unsupported_metadata_namespaces,
-        "removed_legacy_fulltext_aliases": removed_legacy_fulltext_aliases,
+        "quarantined": quarantined,
+        "quarantine_root": str(quarantine_root) if quarantined else "",
         "recovered_conferences": recovered,
-    })
+    }
+    manifest_path = DATA_ROOT / "state" / "metadata-cache-migrations" / f"{migration_id}.json"
+    write_json(manifest_path, manifest)
+    write_json(DATA_ROOT / "state" / "metadata-cache-migration.json", manifest)
     return {
         "status": "complete",
         "moved_or_deduplicated": len(moves),
         "moves": moves,
-        "removed_invalid_conference_caches": removed_invalid_conference_caches,
-        "removed_unsupported_metadata_namespaces": removed_unsupported_metadata_namespaces,
-        "removed_legacy_fulltext_aliases": removed_legacy_fulltext_aliases,
+        "quarantined_count": len(quarantined),
+        "quarantined": quarantined,
+        "quarantine_root": str(quarantine_root) if quarantined else "",
         "recovered_conferences": recovered,
         "inventory": metadata_cache_inventory(),
         "manifest": str(manifest_path),
