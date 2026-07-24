@@ -8,6 +8,7 @@ from urllib.parse import urljoin
 import fitz
 from bs4 import BeautifulSoup
 
+from .runtime import abstract_is_real
 from ..http import get, receipt
 
 fitz.TOOLS.mupdf_display_errors(False)
@@ -107,7 +108,7 @@ def official_pdf_abstract(row: dict[str, Any], *, source: str) -> None:
     for match in matches:
         abstract = re.sub(r"([A-Za-z])- ([a-z])", r"\1\2", clean(match.group(1)))
         abstract = re.sub(r"\s+([,.;:])", r"\1", abstract).strip(" .,;:")
-        if len(abstract) < 80:
+        if not abstract_is_real(abstract):
             continue
         row["abstract"] = abstract
         row.setdefault("metadata", {})["abstract_source"] = source

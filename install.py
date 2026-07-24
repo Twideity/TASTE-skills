@@ -34,6 +34,7 @@ def data_root() -> Path:
 
 VENV_ROOT = data_root() / "venv"
 INSTALL_STATE = data_root() / "installation.json"
+OPENREVIEW_ENV = data_root() / "read.env"
 
 
 def venv_python(root: Path) -> Path:
@@ -165,11 +166,13 @@ def is_managed_copy() -> bool:
     )
 
 
-def prepare_copy(source_credentials: Path | None = None) -> Path:
+def prepare_copy() -> Path:
     staging = unique_sibling(INSTALLED_SKILL, "staging")
-    shutil.copytree(SOURCE_SKILL, staging, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    if source_credentials and source_credentials.is_file():
-        shutil.copy2(source_credentials, staging / "read.env")
+    shutil.copytree(
+        SOURCE_SKILL,
+        staging,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "*.env.local"),
+    )
     return staging
 
 
@@ -193,10 +196,7 @@ def register_skill() -> str:
     if same_installation(INSTALLED_SKILL):
         return "existing-link"
     if is_managed_copy():
-        credentials = INSTALLED_SKILL / "read.env"
-        staging = prepare_copy(credentials)
-        return activate_copy(staging, INSTALLED_SKILL)
-
+        return activate_copy(prepare_copy(), INSTALLED_SKILL)
     backup = None
     if INSTALLED_SKILL.exists() or INSTALLED_SKILL.is_symlink():
         backup = unique_sibling(INSTALLED_SKILL, "backup")
@@ -206,10 +206,8 @@ def register_skill() -> str:
         result = run(["cmd", "/c", "mklink", "/J", str(INSTALLED_SKILL), str(SOURCE_SKILL)], capture=True)
         if result.returncode == 0:
             return "junction"
-        credentials = backup / "read.env" if backup else None
         try:
-            staging = prepare_copy(credentials)
-            return activate_copy(staging)
+            return activate_copy(prepare_copy())
         except OSError:
             if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
                 backup.rename(INSTALLED_SKILL)
@@ -236,13 +234,28 @@ def verify(python: Path, skill: Path = INSTALLED_SKILL) -> dict[str, object]:
 
 
 def ensure_read_env() -> tuple[Path, bool]:
-    path = INSTALLED_SKILL / "read.env"
+    path = OPENREVIEW_ENV
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_candidates = (INSTALLED_SKILL / "read.env", SOURCE_SKILL / "read.env")
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
+        if not path.is_file():
+            raise RuntimeError(f"OpenReview credential path exists but is not a file: {path}")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
         return path, False
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write("OPENREVIEW_USERNAME=\nOPENREVIEW_PASSWORD=\n")
+    legacy = next((candidate for candidate in legacy_candidates if candidate.is_file()), None)
+    with os.fdopen(descriptor, "wb") as handle:
+        if legacy is not None:
+            with legacy.open("rb") as source:
+                shutil.copyfileobj(source, handle)
+        else:
+            handle.write(b"OPENREVIEW_USERNAME=\nOPENREVIEW_PASSWORD=\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     try:
         path.chmod(0o600)
     except OSError:
@@ -258,8 +271,8 @@ def main() -> int:
         print("Using Python " + ".".join(map(str, python_version(base_python) or ())) + f": {' '.join(base_python)}")
         python = prepare_environment(base_python)
         verify(python, SOURCE_SKILL)
-        registration = register_skill()
         read_env, read_env_created = ensure_read_env()
+        registration = register_skill()
         doctor = verify(python)
         write_install_state(registration, python)
         print(json.dumps({

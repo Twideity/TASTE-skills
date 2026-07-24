@@ -31,12 +31,12 @@ def _detail(row):
 def fetch_metadata(spec):
     year=int(spec["years"][0])
     if year%2: raise ValueError("ECCV is held in even-numbered years")
-    list_url=f"https://eccv.ecva.net/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ECCV",year=year); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
+    list_url=f"https://eccv.ecva.net/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ECCV",year=year,not_found_is_authoritative=True); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
         if not ("/poster/" in href or "/paper/" in href) or url in discovered:continue
-        if not looks_like_title(title):continue
         discovered.add(url)
+        if not looks_like_title(title):continue
         seen.add(url); rows.append({"title":title,"abstract":"","authors":[],"published":f"{year}-01-01","year":year,"url":url,"pdf_url":"","venue":"ECCV","categories":[],"identifiers":{},"metadata":{"official_index":list_url}})
     checkpointed_details(spec,rows,adapter="eccv_virtual",enrich=_detail,workers=worker_count(spec,16))
     return finish(spec,rows,adapter="eccv_virtual",requests=[receipt(r)],proof="official_ecva_index_exhausted_and_all_details_enriched",discovered_count=len(discovered))

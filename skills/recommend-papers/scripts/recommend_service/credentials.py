@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import os
+import platform
 from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
 
 
-SKILL_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OPENREVIEW_ENV = SKILL_ROOT / "read.env"
+def _application_data_root() -> Path:
+    if platform.system() == "Windows":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "TASTE" / "recommend-papers"
+    if platform.system() == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "TASTE" / "recommend-papers"
+    xdg_data = str(os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share"
+    return base / "taste" / "recommend-papers"
+
+
+DEFAULT_OPENREVIEW_ENV = _application_data_root() / "read.env"
 
 
 def openreview_settings() -> dict[str, Any]:

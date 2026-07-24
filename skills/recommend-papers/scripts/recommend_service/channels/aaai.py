@@ -5,25 +5,26 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from .base import Channel
 from .conference_common import complete_abstract_catalog
-from .runtime import AuthoritativeEmptyCatalog, checkpointed_details, clean, finish, looks_like_title, response, worker_count
+from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf
 from ..http import receipt
 ID="aaai"; SOURCE="AAAI Proceedings"
 
 def _key(v): return re.sub(r"[^a-z0-9]+"," ",clean(v).lower()).strip()
 def _issues(year):
-    archive="https://ojs.aaai.org/index.php/AAAI/issue/archive"; links=[]; receipts=[]; next_url=archive; seen_pages=set()
+    archive="https://ojs.aaai.org/index.php/AAAI/issue/archive"; links=[]; receipts=[]; next_url=archive; seen_pages=set(); issue_candidates=0
     while next_url and next_url not in seen_pages:
         if len(seen_pages)>=200: raise RuntimeError("AAAI OJS archive pagination exceeded 200 pages")
         seen_pages.add(next_url); r=response(next_url); receipts.append(receipt(r)); s=BeautifulSoup(r.text,"html.parser"); found=0
-        for a in s.select("a.title[href], .obj_issue_summary a[href], a[href*='/issue/view/']"):
+        candidates=s.select("a.title[href], .obj_issue_summary a[href], a[href*='/issue/view/']"); issue_candidates+=len(candidates)
+        for a in candidates:
             label=clean(a.get_text(" ",strip=True)); context=clean(a.parent.get_text(" ",strip=True) if a.parent else label)
             if str(year) not in f"{label} {context}": continue
             pair=(label or str(year),urljoin(r.url,str(a.get("href"))))
             if pair not in links: links.append(pair); found+=1
         if links and not found: break
         next_link=s.select_one("a.next[href]"); next_url=urljoin(r.url,str(next_link.get("href"))) if next_link else ""
-    return links,receipts
+    return links,receipts,issue_candidates
 def _detail(row):
     r=response(row["url"],timeout=45); s=BeautifulSoup(r.text,"html.parser")
     node=s.select_one(".item.abstract .value, section.item.abstract, #abstract"); row["abstract"]=clean(node.get_text(" ",strip=True) if node else "")
@@ -32,8 +33,10 @@ def _detail(row):
     if doi: row.setdefault("identifiers",{})["doi"]=clean(doi.get("content"))
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 def fetch_metadata(spec):
-    year=int(spec["years"][0]); issues,requests=_issues(year)
-    if not issues: raise AuthoritativeEmptyCatalog(f"AAAI OJS has no published issue for {year}")
+    year=int(spec["years"][0]); issues,requests,issue_candidates=_issues(year)
+    if not issues:
+        error=AuthoritativeEmptyCatalog if issue_candidates else IncompleteCatalogError
+        raise error(f"AAAI OJS has no published issue for {year}" if issue_candidates else "AAAI OJS archive exposed no parseable issue links")
     rows=[]; seen=set(); discovered_count=0
     for label,url in issues:
         r=response(url); requests.append(receipt(r)); s=BeautifulSoup(r.text,"html.parser")

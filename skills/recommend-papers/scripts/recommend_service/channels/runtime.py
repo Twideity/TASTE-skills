@@ -62,10 +62,18 @@ def response(url: str, *, timeout: int = 60):
     return result
 
 
-def catalog_response(url: str, *, label: str, year: int, timeout: int = 60):
+def catalog_response(
+    url: str,
+    *,
+    label: str,
+    year: int,
+    timeout: int = 60,
+    not_found_is_authoritative: bool = False,
+):
     result = get(url, timeout=timeout)
     if result.status_code == 404:
-        raise AuthoritativeEmptyCatalog(f"{label} has no published catalog for {year}")
+        error = AuthoritativeEmptyCatalog if not_found_is_authoritative else IncompleteCatalogError
+        raise error(f"{label} has no published catalog for {year}")
     result.raise_for_status()
     return result
 
@@ -164,6 +172,7 @@ def finish(
     requests: list[dict[str, Any]],
     proof: str,
     discovered_count: int | None = None,
+    authoritative_empty: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     discovered = len(rows) if discovered_count is None else int(discovered_count)
     minimum = int(spec.get("minimum_catalog_records") or 0)
@@ -172,10 +181,12 @@ def finish(
             raise IncompleteCatalogError(
                 f"{adapter} discovered {discovered} records but produced no usable metadata"
             )
-        raise AuthoritativeEmptyCatalog(
-            f"{adapter} official catalog exhausted with zero records for "
+        error = AuthoritativeEmptyCatalog if authoritative_empty else IncompleteCatalogError
+        raise error(
+            f"{adapter} returned zero records for "
             f"{clean(spec.get('venue_id') or spec.get('venue'))} "
-            f"{(spec.get('years') or ['unknown'])[0]}"
+            f"{(spec.get('years') or ['unknown'])[0]}; "
+            + ("the owning channel explicitly proved authoritative absence" if authoritative_empty else "absence was not proven")
         )
     invalid = [
         clean(row.get("title"))

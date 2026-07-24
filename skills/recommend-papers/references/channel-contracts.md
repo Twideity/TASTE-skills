@@ -27,7 +27,9 @@ shared body and paper-identity validation before publication.
 Conference caches are accepted only when payload/source/cache-key,
 channel/schema/year, receipt counts, unique identities, row venues and any
 minimum catalog size all match; catalog exhaustion and a real abstract for
-every record remain mandatory. arXiv and bioRxiv shards bind their source,
+every record remain mandatory. A current-year ACM/DBLP-only pool also requires
+an official pool or an independently justified count floor. arXiv and bioRxiv
+shards bind their source,
 date/category, identifiers and full abstracts, and distinguish immutable
 closed days from provisional current-day shards. Full-text caches are
 channel-qualified, hashed and acquisition-contract-versioned under

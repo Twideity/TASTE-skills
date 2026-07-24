@@ -18,12 +18,12 @@ def _detail(row):
 
 def fetch_metadata(spec):
     year=int(spec["years"][0]); list_url=f"https://openaccess.thecvf.com/ICCV{year}?day=all"
-    r=catalog_response(list_url,label="ICCV",year=year); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
+    r=catalog_response(list_url,label="ICCV",year=year,not_found_is_authoritative=True); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
     for node in s.select("dt.ptitle a[href], dt a[href]"):
         title=clean(node.get_text(" ",strip=True)); url=urljoin(list_url,str(node.get("href") or ""))
         if url in discovered: continue
-        if not looks_like_title(title): continue
         discovered.add(url)
+        if not looks_like_title(title): continue
         seen.add(url); parent=node.find_parent("dt"); authors=[]; pdf=""
         for sibling in parent.find_next_siblings(["dd","dt"]) if parent else []:
             if sibling.name=="dt": break

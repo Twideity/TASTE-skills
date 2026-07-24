@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from .base import Channel
 from .conference_common import complete_abstract_catalog
-from .runtime import checkpointed_details, clean, finish, worker_count
+from .runtime import AuthoritativeEmptyCatalog, abstract_is_real, checkpointed_details, clean, finish, worker_count
 from .shared import acl_pdf_abstract, explicit_pdf, values_blob
 from ..http import get, receipt
 
@@ -23,7 +23,7 @@ def _detail(row: dict[str, Any]) -> None:
     node = soup.select_one("#abstract, .card-body.acl-abstract, div.acl-abstract")
     if node:
         row["abstract"] = re.sub(r"^abstract\s*[:—-]?\s*", "", clean(node.get_text(" ", strip=True)), flags=re.I)
-    if not clean(row.get("abstract")):
+    if not abstract_is_real(row.get("abstract")):
         acl_pdf_abstract(row)
     row.setdefault("metadata", {})["detail_receipt"] = receipt(response)
 
@@ -34,6 +34,7 @@ def fetch_metadata(spec):
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     discovered_count = 0
+    not_found_count = 0
     for source_url, wanted_volume in (
         (f"https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml/{year}.emnlp.xml", ""),
         (f"https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml/{year}.findings.xml", "emnlp"),
@@ -41,6 +42,7 @@ def fetch_metadata(spec):
         response = get(source_url, timeout=90)
         requests.append(receipt(response))
         if response.status_code == 404:
+            not_found_count += 1
             continue
         response.raise_for_status()
         root = ET.fromstring(response.content)
@@ -66,7 +68,9 @@ def fetch_metadata(spec):
                 abstract_node = node.find("abstract")
                 abstract = clean("".join(abstract_node.itertext()) if abstract_node is not None else "")
                 rows.append({"title": title, "abstract": abstract, "authors": authors, "published": f"{year}-01-01", "year": year, "url": paper_url, "pdf_url": paper_url.rstrip("/") + ".pdf", "venue": "EMNLP", "categories": [], "identifiers": {"doi": clean(node.findtext("doi")), "acl_anthology_id": anthology_id}, "metadata": {"official_xml": source_url}})
-    missing = [row for row in rows if not clean(row.get("abstract"))]
+    if not_found_count == 2:
+        raise AuthoritativeEmptyCatalog(f"ACL Anthology has no EMNLP or Findings volume for {year}")
+    missing = [row for row in rows if not abstract_is_real(row.get("abstract"))]
     checkpointed_details(
         spec,
         missing,

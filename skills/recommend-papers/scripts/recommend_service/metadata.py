@@ -738,6 +738,53 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
         "minimum_catalog_records": minimum or None,
         "minimum_catalog_records_ok": not minimum or len(rows) >= minimum,
     })
+    completion_evidence = (
+        receipt_data.get("catalog_completion_evidence")
+        if isinstance(receipt_data.get("catalog_completion_evidence"), dict)
+        else {}
+    )
+    if not completion_evidence:
+        try:
+            legacy_official_count = int(
+                receipt_data.get("official_title_pool_count")
+                or receipt_data.get("official_proceedings_count")
+                or 0
+            )
+        except (TypeError, ValueError):
+            legacy_official_count = 0
+        legacy_proof = clean(receipt_data.get("exhaustion_proof"))
+        if legacy_official_count > 0 and legacy_proof.startswith("official_") and "exhausted" in legacy_proof:
+            completion_evidence = {
+                "kind": "legacy_official_receipt",
+                "observed_count": legacy_official_count,
+            }
+    current_acm_completion_ok = True
+    if venue_id in {"kdd", "sigir", "cikm", "www"} and expected_year >= datetime.now(timezone.utc).year:
+        evidence_kind = clean(completion_evidence.get("kind"))
+        try:
+            evidence_count = int(completion_evidence.get("observed_count") or 0)
+            source_candidate_count = int(
+                completion_evidence.get("source_candidate_count") or evidence_count
+            )
+        except (TypeError, ValueError):
+            evidence_count = 0
+            source_candidate_count = 0
+        current_acm_completion_ok = (
+            evidence_kind in {
+                "official_embedded_abstract_proceedings",
+                "official_program",
+                "official_title_pool",
+                "legacy_official_receipt",
+            }
+            and evidence_count > 0
+            and source_candidate_count == evidence_count
+        ) or (
+            evidence_kind == "independently_justified_minimum"
+            and minimum > 0
+            and evidence_count >= minimum
+        )
+    audit["catalog_completion_evidence"] = completion_evidence or None
+    audit["current_acm_completion_evidence_ok"] = current_acm_completion_ok
     complete = (
         receipt_data.get("status") == "complete"
         and receipt_data.get("complete_catalog") is True
@@ -747,6 +794,7 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
         and payload_binding_ok
         and row_binding_ok
         and receipt_binding_ok
+        and current_acm_completion_ok
         and (not minimum or len(rows) >= minimum)
         and audit["metadata_completeness_ok"]
     )

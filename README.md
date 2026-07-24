@@ -22,10 +22,10 @@ In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the instal
 
 ### 2. Configure OpenReview
 
-The installer creates the following file automatically. Open it and fill in your OpenReview account:
+The installer creates an external application-data file and prints its exact path. On macOS, open:
 
 ```text
-$HOME/.agents/skills/recommend-papers/read.env
+$HOME/Library/Application Support/TASTE/recommend-papers/read.env
 ```
 
 ```dotenv
@@ -254,10 +254,10 @@ python install.py
 
 ### 2. 配置OpenReview账户
 
-安装器会自动生成以下文件，打开它并填写OpenReview账户：
+安装器会在外部应用数据目录生成凭据文件并输出其准确路径。在macOS上请打开：
 
 ```text
-$HOME/.agents/skills/recommend-papers/read.env
+$HOME/Library/Application Support/TASTE/recommend-papers/read.env
 ```
 
 ```dotenv

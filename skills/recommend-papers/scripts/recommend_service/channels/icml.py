@@ -33,13 +33,13 @@ def _detail(row):
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 
 def fetch_metadata(spec):
-    year=int(spec["years"][0]); list_url=f"https://icml.cc/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ICML",year=year,timeout=90)
+    year=int(spec["years"][0]); list_url=f"https://icml.cc/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ICML",year=year,timeout=90,not_found_is_authoritative=True)
     s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
         if not any(x in href for x in ("/poster/","/oral/","/paper/","/spotlight/")) or url in discovered: continue
-        if not looks_like_title(title): continue
         discovered.add(url)
+        if not looks_like_title(title): continue
         seen.add(url); presentation=next((label for marker,label in (("/oral/","oral"),("/spotlight/","spotlight"),("/poster/","poster")) if marker in href),"paper")
         rows.append({"title":title,"abstract":"","authors":[],"published":f"{year}-01-01","year":year,"url":url,"pdf_url":"","venue":"ICML","categories":[],"presentation_type":presentation,"identifiers":{},"metadata":{"official_index":list_url,"presentation_type":presentation}})
     checkpointed_details(spec,rows,adapter="icml_official_virtual",enrich=_detail,workers=worker_count(spec,16))

@@ -7,7 +7,6 @@ dependencies:
   - filelock
   - pymupdf
   - requests
-  - pytest
   - pip
   - pip:
       - openreview-py==2.3.1

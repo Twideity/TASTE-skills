@@ -975,10 +975,21 @@ def publish_cache(paper: dict[str, Any], work_dir: Path, result: dict[str, Any])
                     target = temporary / child.name
                     shutil.copytree(child, target) if child.is_dir() else shutil.copy2(child, target)
                 cached_result = _rewrite_root(result, work_dir, destination)
+                replaced = None
+                if destination.exists() or destination.is_symlink():
+                    replaced_root = safe_write_target(destination.parent / ".replaced" / destination.name)
+                    replaced_root.mkdir(parents=True, exist_ok=True)
+                    replaced = replaced_root / f"{time.time_ns()}.invalid-cache"
+                    cached_result["replaced_invalid_cache_path"] = str(replaced)
                 write_json(temporary / "acquisition.json", cached_result)
-                if destination.exists():
-                    shutil.rmtree(destination)
-                os.replace(temporary, destination)
+                if replaced is not None:
+                    os.replace(destination, replaced)
+                try:
+                    os.replace(temporary, destination)
+                except OSError:
+                    if replaced is not None and not destination.exists() and not destination.is_symlink():
+                        os.replace(replaced, destination)
+                    raise
                 for alias in _cache_aliases(paper):
                     write_json(_alias_path(alias), {
                         "alias": alias,

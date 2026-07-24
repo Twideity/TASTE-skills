@@ -298,8 +298,22 @@ def request_slot(service: str, *, max_wait_seconds: float | None = None) -> Iter
     limit = concurrency_limit(service)
     with _locks_guard:
         semaphore = _semaphores.setdefault((service, limit), threading.BoundedSemaphore(limit))
-    with semaphore:
-        with _cross_process_slot(service, limit, max_wait_seconds=max_wait_seconds):
+    started = time.monotonic()
+
+    def remaining_budget() -> float | None:
+        if max_wait_seconds is None:
+            return None
+        return max(0.0, float(max_wait_seconds) - (time.monotonic() - started))
+
+    thread_wait = remaining_budget()
+    acquired = semaphore.acquire(timeout=thread_wait) if thread_wait is not None else semaphore.acquire()
+    if not acquired:
+        raise ServiceRequestDeferred(
+            f"{service} request deferred while waiting for a thread slot ({max_wait_seconds:.1f}s budget exhausted)"
+        )
+    try:
+        cross_process_wait = remaining_budget()
+        with _cross_process_slot(service, limit, max_wait_seconds=cross_process_wait):
             # Never sleep while holding the state-file lock.  Recheck after
             # sleeping so another process cannot reserve the same start time.
             while True:
@@ -336,15 +350,16 @@ def request_slot(service: str, *, max_wait_seconds: float | None = None) -> Iter
                 if reservation["ready"]:
                     break
                 wait = float(reservation["wait"])
+                aggregate_remaining = remaining_budget()
                 service_cap = (
                     _positive_float_env("DBLP_MAX_RETRY_AFTER_WAIT_SEC", 10.0) if family == "dblp"
                     else _positive_float_env("ACM_MAX_COOLDOWN_WAIT_SEC", 5.0) if family == "acm"
                     else None
                 )
                 effective_cap = (
-                    min(float(max_wait_seconds), float(service_cap))
-                    if max_wait_seconds is not None and service_cap is not None
-                    else max_wait_seconds if max_wait_seconds is not None
+                    min(float(aggregate_remaining), float(service_cap))
+                    if aggregate_remaining is not None and service_cap is not None
+                    else aggregate_remaining if aggregate_remaining is not None
                     else service_cap
                 )
                 if effective_cap is not None and wait > effective_cap:
@@ -353,6 +368,8 @@ def request_slot(service: str, *, max_wait_seconds: float | None = None) -> Iter
                     )
                 time.sleep(wait)
             yield
+    finally:
+        semaphore.release()
 
 
 def _record_response(service: str, status_code: int, retry_after: float = 0.0, retry_attempt: int = 0) -> None:

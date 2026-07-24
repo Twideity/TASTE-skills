@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 MINIMUM_PYTHON = (3, 10)
+sys.dont_write_bytecode = True
 
 
 def requirements_path() -> Path:

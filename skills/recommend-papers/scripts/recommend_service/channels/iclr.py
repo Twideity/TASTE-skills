@@ -54,7 +54,7 @@ def fetch_metadata(spec):
         rows.extend(page_rows); offset+=source_count
         if source_count<page_limit:break
         time.sleep(2.1)
-    result,receipt=finish(spec,rows,adapter="openreview",requests=requests,proof="openreview_venueid_pagination_exhausted",discovered_count=sum(int(item.get("source_count") or 0) for item in requests))
+    result,receipt=finish(spec,rows,adapter="openreview",requests=requests,proof="openreview_venueid_pagination_exhausted",discovered_count=sum(int(item.get("source_count") or 0) for item in requests),authoritative_empty=True)
     receipt["login_retry_errors"]=login_errors
     return result,receipt
 def pdf_candidates(paper:dict[str,Any]):

@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 
 from .base import Channel
 from .conference_common import complete_abstract_catalog
-from .runtime import AuthoritativeEmptyCatalog, checkpointed_details, clean, finish, worker_count
+from .runtime import AuthoritativeEmptyCatalog, abstract_is_real, checkpointed_details, clean, finish, worker_count
 from .shared import acl_pdf_abstract, explicit_pdf, values_blob
 from ..http import get, receipt
 
@@ -23,7 +23,7 @@ def _detail(row: dict[str, Any]) -> None:
     node = soup.select_one("#abstract, .card-body.acl-abstract, div.acl-abstract")
     if node:
         row["abstract"] = re.sub(r"^abstract\s*[:—-]?\s*", "", clean(node.get_text(" ", strip=True)), flags=re.I)
-    if not clean(row.get("abstract")):
+    if not abstract_is_real(row.get("abstract")):
         acl_pdf_abstract(row)
     row.setdefault("metadata", {})["detail_receipt"] = receipt(response)
 
@@ -59,7 +59,7 @@ def fetch_metadata(spec):
             abstract_node = node.find("abstract")
             abstract = clean("".join(abstract_node.itertext()) if abstract_node is not None else "")
             rows.append({"title": title, "abstract": abstract, "authors": authors, "published": f"{year}-01-01", "year": year, "url": paper_url, "pdf_url": paper_url.rstrip("/") + ".pdf", "venue": "ACL", "categories": [], "identifiers": {"doi": clean(node.findtext("doi")), "acl_anthology_id": anthology_id}, "metadata": {"official_xml": source_url}})
-    missing = [row for row in rows if not clean(row.get("abstract"))]
+    missing = [row for row in rows if not abstract_is_real(row.get("abstract"))]
     checkpointed_details(
         spec,
         missing,
