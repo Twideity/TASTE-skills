@@ -27,6 +27,7 @@ from .storage import DATA_ROOT, FULLTEXT_CACHE_ROOT, now_iso, read_json, safe_wr
 MIN_FULL_TEXT_CHARS = 1200
 MIN_HTML_FULL_TEXT_CHARS = 4000
 ACQUISITION_SCHEMA_VERSION = 3
+LEGACY_UPGRADABLE_ACQUISITION_SCHEMAS = (2,)
 _cache_publish_lock = threading.Lock()
 _openreview_client_lock = threading.Lock()
 _openreview_client_cache: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
@@ -270,11 +271,8 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
             seen.add(value)
             candidates.append({"url": value, "kind": kind})
 
-    try:
-        owning_channel = channel_for_paper(paper)
-    except KeyError:
-        owning_channel = None
-    for candidate in owning_channel.pdf_candidates(paper) if owning_channel is not None else []:
+    owning_channel = channel_for_paper(paper)
+    for candidate in owning_channel.pdf_candidates(paper):
         add(candidate["url"], candidate["kind"])
     if not include_oa_lookups:
         for page_url in (clean(paper.get("url")), clean((paper.get("metadata") or {}).get("url") if isinstance(paper.get("metadata"), dict) else "")):
@@ -556,13 +554,10 @@ def _html_route_allowed(paper: dict[str, Any], url: str) -> tuple[bool, str]:
     lowered = clean(url).lower()
     if re.search(r"/(?:poster|abstract)(?:/|[-_.])|openreview\.net/forum", lowered):
         return False, "conference_or_abstract_page_is_not_full_text"
-    try:
-        channel = channel_for_paper(paper)
-    except KeyError:
-        channel = None
-    if channel is not None and getattr(channel, "kind", "") == "conference":
+    channel = channel_for_paper(paper)
+    if getattr(channel, "kind", "") == "conference":
         return False, "conference_detail_page_is_not_full_text"
-    if channel is not None and getattr(channel, "id", "") == "arxiv":
+    if getattr(channel, "id", "") == "arxiv":
         return False, "arxiv_abstract_page_is_not_full_text"
     return True, ""
 
@@ -698,6 +693,10 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
 def acquire(paper: dict[str, Any], work_dir: Path) -> dict[str, Any]:
     """Acquire one paper without allowing a server cooldown to pin a worker indefinitely."""
     try:
+        channel_for_paper(paper)
+    except KeyError as exc:
+        raise ValueError("Paper does not identify a registered full-text channel") from exc
+    try:
         wait_budget = max(0.0, float(os.environ.get("RECOMMEND_PAPERS_FULLTEXT_RETRY_AFTER_WAIT_CAP_SECONDS", "120") or 120))
     except ValueError:
         wait_budget = 120.0
@@ -765,28 +764,28 @@ def _transient_acquisition(*groups: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def cache_key(paper: dict[str, Any]) -> str:
-    return stable_hash({"schema": ACQUISITION_SCHEMA_VERSION, "identity": paper_identity(paper)})
+def cache_key(
+    paper: dict[str, Any],
+    schema_version: int = ACQUISITION_SCHEMA_VERSION,
+) -> str:
+    return stable_hash({"schema": schema_version, "identity": paper_identity(paper)})
 
 
 def _cache_channel(paper: dict[str, Any]) -> str:
-    try:
-        return channel_for_paper(paper).id
-    except KeyError:
-        return "other"
+    return channel_for_paper(paper).id
 
 
-def cache_directory(paper: dict[str, Any]) -> Path:
-    return FULLTEXT_CACHE_ROOT / _cache_channel(paper) / cache_key(paper)
+def cache_directory(
+    paper: dict[str, Any],
+    schema_version: int = ACQUISITION_SCHEMA_VERSION,
+) -> Path:
+    return FULLTEXT_CACHE_ROOT / _cache_channel(paper) / cache_key(paper, schema_version)
 
 
 def _channel_pdf_slot(paper: dict[str, Any]) -> threading.BoundedSemaphore:
-    try:
-        channel = channel_for_paper(paper)
-        channel_id = channel.id
-        capacity = max(1, int(channel.pdf_workers))
-    except (KeyError, TypeError, ValueError):
-        channel_id, capacity = "other", 1
+    channel = channel_for_paper(paper)
+    channel_id = channel.id
+    capacity = max(1, int(channel.pdf_workers))
     with _channel_pdf_locks_guard:
         slot = _channel_pdf_slots.get(channel_id)
         if slot is None:
@@ -841,6 +840,17 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _cache_identity_matches(paper: dict[str, Any], cached_paper: dict[str, Any]) -> bool:
+    wanted_aliases = set(_cache_aliases(paper))
+    cached_aliases = set(_cache_aliases(cached_paper))
+    for prefix in ("doi:", "arxiv_id:", "openreview_id:", "pmcid:"):
+        wanted_exact = {alias for alias in wanted_aliases if f"|{prefix}" in alias}
+        cached_exact = {alias for alias in cached_aliases if f"|{prefix}" in alias}
+        if wanted_exact and cached_exact and wanted_exact.isdisjoint(cached_exact):
+            return False
+    return bool(wanted_aliases & cached_aliases)
+
+
 def _payload_files_valid(
     paper: dict[str, Any],
     payload: dict[str, Any],
@@ -886,6 +896,90 @@ def _payload_files_valid(
     return True
 
 
+def _upgradeable_legacy_result(
+    paper: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    allowed_roots: list[Path],
+) -> dict[str, Any] | None:
+    try:
+        schema_version = int(payload.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        return None
+    cached_paper = payload.get("paper") if isinstance(payload.get("paper"), dict) else {}
+    if (
+        schema_version not in LEGACY_UPGRADABLE_ACQUISITION_SCHEMAS
+        or payload.get("full_text_available") is not True
+        or clean(payload.get("identity")) != paper_identity(paper)
+        or not _cache_identity_matches(paper, cached_paper)
+    ):
+        return None
+    text_path = Path(clean(payload.get("text_path"))).expanduser()
+    if (
+        not text_path.is_file()
+        or not any(_is_within(text_path, root) for root in allowed_roots)
+    ):
+        return None
+    try:
+        text = text_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not _body_ok(
+        text,
+        require_sections=clean(payload.get("text_kind")).lower() == "html",
+    ) or not _identity_ok(paper, text):
+        return None
+    pdf_value = clean(payload.get("pdf_path"))
+    if pdf_value:
+        pdf_path = Path(pdf_value).expanduser()
+        if (
+            not pdf_path.is_file()
+            or not any(_is_within(pdf_path, root) for root in allowed_roots)
+        ):
+            return None
+        try:
+            with pdf_path.open("rb") as handle:
+                if handle.read(4) != b"%PDF":
+                    return None
+        except OSError:
+            return None
+    return {
+        **payload,
+        "schema_version": ACQUISITION_SCHEMA_VERSION,
+        "identity": paper_identity(paper),
+        "paper": paper,
+        "upgraded_from_schema_version": schema_version,
+        "upgraded_at": now_iso(),
+    }
+
+
+def _upgrade_selected_legacy_cache(
+    paper: dict[str, Any],
+    directory: Path,
+) -> dict[str, Any] | None:
+    payload = read_json(directory / "acquisition.json", {})
+    if not isinstance(payload, dict):
+        return None
+    upgraded = _upgradeable_legacy_result(paper, payload, allowed_roots=[directory])
+    if upgraded is None:
+        return None
+    result = publish_cache(paper, directory, upgraded, _discover_existing=False)
+    destination = cache_directory(paper)
+    if directory.resolve(strict=False) != destination.resolve(strict=False) and directory.exists():
+        replaced_root = safe_write_target(
+            directory.parent / ".replaced" / directory.name
+        )
+        replaced_root.mkdir(parents=True, exist_ok=True)
+        replaced = replaced_root / f"{time.time_ns()}.legacy-schema"
+        try:
+            os.replace(directory, replaced)
+            result["legacy_cache_preserved_at"] = str(replaced)
+        except OSError:
+            result["legacy_cache_retained_at"] = str(directory)
+    result["cache_status"] = "hit_upgraded_schema"
+    return result
+
+
 def _cached_from_directory(paper: dict[str, Any], directory: Path) -> dict[str, Any] | None:
     channel_root = FULLTEXT_CACHE_ROOT / _cache_channel(paper)
     if directory.resolve(strict=False).parent != channel_root.resolve(strict=False):
@@ -895,14 +989,7 @@ def _cached_from_directory(paper: dict[str, Any], directory: Path) -> dict[str, 
     if not isinstance(payload, dict) or payload.get("schema_version") != ACQUISITION_SCHEMA_VERSION or payload.get("full_text_available") is not True:
         return None
     cached_paper = payload.get("paper") if isinstance(payload.get("paper"), dict) else {}
-    wanted_aliases = set(_cache_aliases(paper))
-    cached_aliases = set(_cache_aliases(cached_paper))
-    for prefix in ("doi:", "arxiv_id:", "openreview_id:", "pmcid:"):
-        wanted_exact = {alias for alias in wanted_aliases if f"|{prefix}" in alias}
-        cached_exact = {alias for alias in cached_aliases if f"|{prefix}" in alias}
-        if wanted_exact and cached_exact and wanted_exact.isdisjoint(cached_exact):
-            return None
-    if not wanted_aliases & cached_aliases:
+    if not _cache_identity_matches(paper, cached_paper):
         return None
     if not _payload_files_valid(paper, payload, allowed_roots=[directory]):
         return None
@@ -914,6 +1001,13 @@ def cached(paper: dict[str, Any]) -> dict[str, Any] | None:
     direct = _cached_from_directory(paper, cache_directory(paper))
     if direct:
         return direct
+    for schema_version in LEGACY_UPGRADABLE_ACQUISITION_SCHEMAS:
+        upgraded = _upgrade_selected_legacy_cache(
+            paper,
+            cache_directory(paper, schema_version),
+        )
+        if upgraded:
+            return upgraded
     for alias in _cache_aliases(paper):
         mapping = read_json(_alias_path(alias), {})
         cache_dir = Path(clean(mapping.get("cache_dir"))).expanduser() if isinstance(mapping, dict) else Path()
@@ -925,6 +1019,8 @@ def cached(paper: dict[str, Any]) -> dict[str, Any] | None:
             and cache_dir.resolve(strict=False).parent == channel_root.resolve(strict=False)
         ):
             hit = _cached_from_directory(paper, cache_dir)
+            if hit is None:
+                hit = _upgrade_selected_legacy_cache(paper, cache_dir)
             if hit:
                 hit["cache_alias"] = alias
                 return hit
@@ -947,7 +1043,13 @@ def _rewrite_root(value: Any, source: Path, destination: Path) -> Any:
     return value
 
 
-def publish_cache(paper: dict[str, Any], work_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
+def publish_cache(
+    paper: dict[str, Any],
+    work_dir: Path,
+    result: dict[str, Any],
+    *,
+    _discover_existing: bool = True,
+) -> dict[str, Any]:
     if result.get("full_text_available") is not True:
         return result
     destination = safe_write_target(cache_directory(paper))
@@ -958,7 +1060,11 @@ def publish_cache(paper: dict[str, Any], work_dir: Path, result: dict[str, Any])
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _cache_publish_lock:
         with FileLock(str(lock_path)):
-            existing = cached(paper)
+            existing = (
+                cached(paper)
+                if _discover_existing
+                else _cached_from_directory(paper, destination)
+            )
             if existing:
                 return existing
             source_text = Path(clean(result.get("text_path"))).expanduser()
@@ -1005,6 +1111,13 @@ def publish_cache(paper: dict[str, Any], work_dir: Path, result: dict[str, Any])
 
 def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> dict[str, Any]:
     run_dir = safe_write_target(run_dir)
+    for index, paper in enumerate(papers, 1):
+        try:
+            channel_for_paper(paper)
+        except KeyError as exc:
+            raise ValueError(
+                f"Paper {index} does not identify a registered full-text channel"
+            ) from exc
     input_dir = run_dir / "papers"
     input_dir.mkdir(parents=True, exist_ok=True)
     update_run(run_dir, stage="fulltext_acquisition", counts={"requested": len(papers), "completed": 0, "ready": 0})
@@ -1034,6 +1147,23 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
             hit["index"] = index
             write_json(receipt_path, hit)
             return hit
+        if isinstance(prior, dict):
+            upgraded_prior = _upgradeable_legacy_result(
+                paper,
+                prior,
+                allowed_roots=[paper_dir],
+            )
+            if upgraded_prior is not None:
+                hit = publish_cache(
+                    paper,
+                    paper_dir,
+                    upgraded_prior,
+                    _discover_existing=False,
+                )
+                hit["index"] = index
+                hit["cache_status"] = "run_resume_upgraded_schema"
+                write_json(receipt_path, hit)
+                return hit
         paper_dir.mkdir(parents=True, exist_ok=True)
         try:
             with _channel_pdf_slot(paper):

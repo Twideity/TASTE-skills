@@ -5,7 +5,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import AuthoritativeEmptyCatalog, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf, values_blob
@@ -112,4 +112,4 @@ def pdf_candidates(paper: dict[str, Any]):
         rows.append({"url": f"https://proceedings.neurips.cc/paper_files/paper/{year}/file/{digest}-Paper-{track}.pdf", "kind": "neurips_official_pdf", "official_source": SOURCE})
     return list({row["url"]: row for row in rows}.values())
 
-CHANNEL = Channel(ID, "conference", fetch_metadata, 2, 8, 4, SOURCE, complete_abstract_catalog, pdf_candidates)
+CHANNEL = Channel(ID, "conference", fetch_metadata, 3, 8, 4, SOURCE, complete_abstract_catalog, pdf_candidates, CONFERENCE_METADATA_FIELDS)

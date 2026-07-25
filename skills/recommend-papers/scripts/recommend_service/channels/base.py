@@ -5,8 +5,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..storage import METADATA_CACHE_ROOT
+from .runtime import AuthoritativeEmptyCatalog, assert_required_metadata
 
 MetadataFetcher = Callable[[dict[str, Any]], tuple[list[dict[str, Any]], dict[str, Any]]]
+CONFERENCE_METADATA_FIELDS = (
+    "title", "abstract", "authors", "published", "year", "venue", "url|pdf_url",
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,9 @@ class Channel:
     official_source: str
     cache_validator: Callable[[dict[str, Any], dict[str, Any]], tuple[bool, dict[str, Any]]]
     pdf_builder: Callable[[dict[str, Any]], list[dict[str, str]]]
+    required_metadata_fields: tuple[str, ...]
+    edition_year_parity: int | None = None
+    year_lookback: int = 3
 
     def metadata_cache_path(self, spec: dict[str, Any]) -> Path:
         if self.kind == "conference":
@@ -51,21 +58,72 @@ class Channel:
             }
 
     def fetch_metadata(
-        self, spec: dict[str, Any]
+        self,
+        spec: dict[str, Any],
+        *,
+        fetch_exact: MetadataFetcher | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        runtime_spec = {**spec, "_channel_metadata_workers": self.metadata_workers}
-        rows, receipt = self.metadata_fetcher(runtime_spec)
         years = [int(value) for value in spec.get("years") or []]
-        receipt = dict(receipt)
-        receipt.update({
-            "requested_years": years,
-            "effective_years": years,
-            "year_fallback": False,
-            "year_fallback_reason": "",
-            "channel": self.id,
-            "channel_metadata_workers": self.metadata_workers,
-        })
-        return rows, receipt
+        if self.kind != "conference":
+            runtime_spec = {**spec, "_channel_metadata_workers": self.metadata_workers}
+            rows, receipt = (fetch_exact or self.metadata_fetcher)(runtime_spec)
+            assert_required_metadata(self.id, rows, self.required_metadata_fields)
+            return rows, dict(receipt)
+        if len(years) != 1:
+            raise ValueError(f"{self.id} requires exactly one requested year")
+
+        requested_year = years[0]
+        attempts: list[dict[str, Any]] = []
+        authoritative_empty: AuthoritativeEmptyCatalog | None = None
+        exact = fetch_exact or self.metadata_fetcher
+        for year in range(requested_year, requested_year - self.year_lookback - 1, -1):
+            if self.edition_year_parity is not None and year % 2 != self.edition_year_parity:
+                attempts.append({"year": year, "status": "not_scheduled"})
+                continue
+            runtime_spec = {
+                **spec,
+                "years": [year],
+                "_channel_metadata_workers": self.metadata_workers,
+            }
+            try:
+                rows, receipt = exact(runtime_spec)
+            except AuthoritativeEmptyCatalog as exc:
+                authoritative_empty = exc
+                attempts.append({
+                    "year": year,
+                    "status": "authoritative_empty",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc)[:500],
+                })
+                continue
+            audit = assert_required_metadata(self.id, rows, self.required_metadata_fields)
+            receipt = dict(receipt)
+            attempts.append({
+                "year": year,
+                "status": "complete",
+                "count": len(rows),
+                "adapter": receipt.get("adapter"),
+            })
+            receipt.update({
+                "requested_years": [requested_year],
+                "effective_years": [year],
+                "year_fallback": year != requested_year,
+                "year_fallback_reason": (
+                    "newer regular editions were authoritatively absent"
+                    if year != requested_year else ""
+                ),
+                "year_attempts": attempts,
+                "channel": self.id,
+                "channel_metadata_workers": self.metadata_workers,
+                "required_metadata_audit": audit,
+            })
+            return rows, receipt
+
+        message = (
+            f"{self.id} has no authoritative complete catalog in candidate years "
+            f"{[item['year'] for item in attempts]}"
+        )
+        raise AuthoritativeEmptyCatalog(message) from authoritative_empty
 
     def pdf_candidates(self, paper: dict[str, Any]) -> list[dict[str, str]]:
         return self.pdf_builder(paper)

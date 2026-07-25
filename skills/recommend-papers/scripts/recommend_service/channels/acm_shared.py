@@ -1305,7 +1305,7 @@ def _official_sigir_program(year: int) -> tuple[list[dict[str, Any]], list[dict[
     # Reject a cover-only or malformed booklet; individual missing abstracts
     # remain eligible for the same exact-identity fallback used by all ACM rows.
     result_receipt = {**receipt(response), "catalog_candidate_count": candidate_count, "catalog_parsed_count": len(rows)}
-    if len(rows) < 100 or len(rows) != candidate_count or not all(row.get("authors") for row in rows):
+    if not rows or len(rows) != candidate_count or not all(row.get("authors") for row in rows):
         return [], [result_receipt]
     return rows, [result_receipt]
 
@@ -1348,6 +1348,8 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
                 "checkpoint_mode": "not_needed_official_embedded_abstracts",
                 "catalog_completion_evidence": {
                     "kind": "official_embedded_abstract_proceedings",
+                    "channel": venue_id,
+                    "year": year,
                     "observed_count": discovered_count,
                     "source_candidate_count": discovered_count,
                 },
@@ -1363,12 +1365,15 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
     else:
         official_rows, official_receipts = _official_acm_title_seed(venue_id, year)
     if not urls and not official_rows:
+        expected_official_routes = {"www": 2, "sigir": 3, "cikm": 3}.get(venue_id, 0)
         if (
-            venue_id == "cikm"
-            and len(official_receipts) == 3
+            expected_official_routes
+            and len(official_receipts) == expected_official_routes
             and all(item.get("status_code") == 404 for item in official_receipts)
         ):
-            raise AuthoritativeEmptyCatalog(f"CIKM has no published official catalog for {year}")
+            raise AuthoritativeEmptyCatalog(
+                f"{venue} has no published official catalog for {year}"
+            )
         raise IncompleteCatalogError(
             f"{venue} official catalog routes did not prove absence and DBLP has no {year} entry"
         )
@@ -1398,22 +1403,26 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
                     doi = match.group(1).rstrip(".,)")
                     break
             rows.append({"title": title, "abstract": "", "authors": authors, "published": f"{year}-01-01", "year": year, "url": next((value for value in ee if value), ""), "pdf_url": next((value for value in ee if re.search(r"\.pdf(?:$|[?#])", value, re.I)), ""), "venue": venue, "categories": [], "identifiers": {"doi": doi, "dblp_key": clean(record.attrib.get("key"))}, "metadata": {"dblp_seed_url": url, "seed_only": True}})
+    dblp_seed_count = len(rows)
     if sigir_program_rows:
         rows = _merge_title_rows(sigir_program_rows, rows)
         for row in rows:
             row.setdefault("metadata", {})["official_title_pool_observed"] = True
     elif official_rows:
         official_keys = {title_key(row.get("title")) for row in official_rows}
-        dblp_by_title = {title_key(row.get("title")): row for row in rows}
-        missing_from_dblp = [row for row in official_rows if title_key(row.get("title")) not in dblp_by_title]
-        rows = _merge_title_rows(rows, official_rows) + missing_from_dblp
+        # The official directory defines the corpus. DBLP may enrich exact
+        # matches but cannot silently append rows outside that directory.
+        rows = _merge_title_rows(official_rows, rows)
         for row in rows:
-            row.setdefault("metadata", {})["official_title_pool_observed"] = title_key(row.get("title")) in official_keys
-    minimum = int(spec.get("minimum_catalog_records") or 0)
+            row.setdefault("metadata", {})["official_title_pool_observed"] = (
+                title_key(row.get("title")) in official_keys
+            )
     if sigir_program_rows:
         source_candidate_count = int(sigir_program_receipts[0].get("catalog_candidate_count") or 0)
         completion_evidence = {
             "kind": "official_program",
+            "channel": venue_id,
+            "year": year,
             "observed_count": len(sigir_program_rows),
             "source_candidate_count": source_candidate_count,
         }
@@ -1429,24 +1438,23 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
             )
         completion_evidence = {
             "kind": "official_title_pool",
+            "channel": venue_id,
+            "year": year,
             "observed_count": len(official_rows),
             "source_candidate_count": source_candidate_count,
         }
-    elif year < datetime.now(timezone.utc).year:
+    elif urls and year < datetime.now(timezone.utc).year:
         completion_evidence = {
-            "kind": "stabilized_dblp_index",
+            "kind": "stabilized_dblp_catalog",
+            "channel": venue_id,
+            "year": year,
             "observed_count": len(rows),
-        }
-    elif minimum:
-        completion_evidence = {
-            "kind": "independently_justified_minimum",
-            "minimum_catalog_records": minimum,
-            "observed_count": len(rows),
+            "source_candidate_count": len(rows),
+            "source_volume_count": len(urls),
         }
     else:
         raise IncompleteCatalogError(
-            f"{venue} {year} currently has only a DBLP title pool; the current edition requires "
-            "an official catalog or an independently justified minimum_catalog_records value"
+            f"{venue} {year} has no structured official or stabilized DBLP catalog evidence"
         )
     discovered_count = len(rows)
     restored_checkpoints = _restore_acm_checkpoints(venue_id, year, rows)
@@ -1515,7 +1523,7 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
     )
     details.update({
         "official_title_pool_count": len(official_rows),
-        "dblp_seed_count": discovered_count - max(0, len([row for row in official_rows if title_key(row.get('title')) not in seen])),
+        "dblp_seed_count": dblp_seed_count,
         "restored_checkpoints": restored_checkpoints,
         "checkpoint_mode": "per_paper_resumable",
         "catalog_completion_evidence": completion_evidence,

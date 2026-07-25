@@ -56,6 +56,75 @@ def abstract_is_real(value: Any) -> bool:
     return True
 
 
+def metadata_field_present(row: dict[str, Any], field: str) -> bool:
+    """Validate one declared channel field without percentage heuristics."""
+    alternatives = [part.strip() for part in field.split("|") if part.strip()]
+    for alternative in alternatives:
+        value: Any = row
+        for part in alternative.split("."):
+            if not isinstance(value, dict):
+                value = None
+                break
+            value = value.get(part)
+        if alternative == "abstract":
+            present = abstract_is_real(value)
+        elif alternative == "authors":
+            present = isinstance(value, list) and bool([item for item in value if clean(item)])
+        elif isinstance(value, (list, dict)):
+            present = bool(value)
+        else:
+            present = bool(clean(value))
+        if present:
+            return True
+    return False
+
+
+def required_metadata_audit(
+    rows: list[dict[str, Any]],
+    required_fields: tuple[str, ...],
+) -> dict[str, Any]:
+    missing_counts = {field: 0 for field in required_fields}
+    examples: dict[str, list[str]] = {field: [] for field in required_fields}
+    malformed = 0
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            malformed += 1
+            for field in required_fields:
+                missing_counts[field] += 1
+                if len(examples[field]) < 5:
+                    examples[field].append(f"<malformed-row-{index}>")
+            continue
+        label = clean(row.get("title")) or f"<row-{index}>"
+        for field in required_fields:
+            if metadata_field_present(row, field):
+                continue
+            missing_counts[field] += 1
+            if len(examples[field]) < 5:
+                examples[field].append(label)
+    return {
+        "required_fields": list(required_fields),
+        "missing_required_field_counts": missing_counts,
+        "missing_required_field_examples": examples,
+        "malformed_record_count": malformed,
+        "required_metadata_complete": bool(rows) and not malformed and not any(missing_counts.values()),
+    }
+
+
+def assert_required_metadata(
+    channel_id: str,
+    rows: list[dict[str, Any]],
+    required_fields: tuple[str, ...],
+) -> dict[str, Any]:
+    audit = required_metadata_audit(rows, required_fields)
+    if not audit["required_metadata_complete"]:
+        raise IncompleteCatalogError(
+            f"{channel_id} required metadata is incomplete: "
+            f"missing={audit['missing_required_field_counts']}, "
+            f"examples={audit['missing_required_field_examples']}"
+        )
+    return audit
+
+
 def response(url: str, *, timeout: int = 60):
     result = get(url, timeout=timeout)
     result.raise_for_status()
@@ -175,7 +244,6 @@ def finish(
     authoritative_empty: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     discovered = len(rows) if discovered_count is None else int(discovered_count)
-    minimum = int(spec.get("minimum_catalog_records") or 0)
     if not rows:
         if discovered:
             raise IncompleteCatalogError(
@@ -193,17 +261,16 @@ def finish(
         for row in rows
         if not abstract_is_real(row.get("abstract"))
     ]
-    if invalid or discovered != len(rows) or (minimum and len(rows) < minimum):
+    if invalid or discovered != len(rows):
         raise IncompleteCatalogError(
             f"{adapter} full-metadata crawl incomplete: records={len(rows)}, "
-            f"discovered={discovered}, minimum={minimum or 'unset'}, "
-            f"invalid_abstracts={len(invalid)}, examples={invalid[:5]}"
+            f"discovered={discovered}, invalid_abstracts={len(invalid)}, "
+            f"examples={invalid[:5]}"
         )
     result = {
         "status": "complete", "complete_catalog": True, "exhausted": True,
         "truncated": False, "exhaustion_proof": proof, "adapter": adapter,
-        "count": len(rows), "discovered_count": discovered,
-        "minimum_catalog_records": minimum or None, "requests": requests,
+        "count": len(rows), "discovered_count": discovered, "requests": requests,
     }
     stage_dir = _detail_stage_dir(spec, adapter)
     if stage_dir.is_dir():

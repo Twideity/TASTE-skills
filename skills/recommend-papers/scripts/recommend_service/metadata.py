@@ -25,7 +25,12 @@ from .storage import (
 )
 from .channels import channel_for_spec
 from .channels.registry import canonical, catalog_entries
-from .channels.runtime import abstract_is_real, clean_abstract
+from .channels.runtime import (
+    abstract_is_real,
+    assert_required_metadata,
+    clean_abstract,
+    required_metadata_audit,
+)
 
 
 ARXIV_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -117,7 +122,7 @@ def _arxiv_entry(entry: ET.Element) -> dict[str, Any]:
     entry_url = clean(entry.findtext("atom:id", default="", namespaces=ARXIV_NS))
     arxiv_id = entry_url.rstrip("/").rsplit("/", 1)[-1].split("v", 1)[0]
     links = {link.attrib.get("title") or link.attrib.get("rel") or "": link.attrib.get("href") or "" for link in entry.findall("atom:link", ARXIV_NS)}
-    return {
+    return normalize({
         "title": entry.findtext("atom:title", default="", namespaces=ARXIV_NS),
         "abstract": entry.findtext("atom:summary", default="", namespaces=ARXIV_NS),
         "authors": [author.findtext("atom:name", default="", namespaces=ARXIV_NS) for author in entry.findall("atom:author", ARXIV_NS)],
@@ -127,7 +132,7 @@ def _arxiv_entry(entry: ET.Element) -> dict[str, Any]:
         "venue": "arXiv",
         "categories": [item.attrib.get("term") for item in entry.findall("atom:category", ARXIV_NS) if item.attrib.get("term")],
         "identifiers": {"arxiv_id": arxiv_id, "doi": clean(entry.findtext("arxiv:doi", default="", namespaces=ARXIV_NS))},
-    }
+    }, "arxiv")
 
 
 class _ArxivRangeTooLarge(RuntimeError):
@@ -143,6 +148,10 @@ def _assert_complete_preprint_rows(
     expected_day: str | None = None,
     expected_category: str | None = None,
 ) -> None:
+    channel = channel_for_spec({"type": source})
+    required_fields = tuple(getattr(channel, "required_metadata_fields", ()))
+    if rows:
+        assert_required_metadata(source, rows, required_fields)
     invalid = []
     identities = []
     for index, row in enumerate(rows):
@@ -183,9 +192,10 @@ def _preprint_shard_valid(
     day: str,
     category: str | None = None,
 ) -> bool:
+    channel = channel_for_spec({"type": source})
     if (
         not isinstance(payload, dict)
-        or payload.get("schema_version") != 2
+        or payload.get("schema_version") != channel.metadata_schema
         or clean(payload.get("source")).lower() != source
         or clean(payload.get("date")) != day
         or not isinstance(payload.get("papers"), list)
@@ -220,7 +230,11 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
         stage_path = _arxiv_page_stage_path(category, start_date, end_date, offset)
         staged = read_json(stage_path, {})
         if isinstance(staged, dict) and staged.get("schema_version") == 1 and staged.get("query") == search_query and staged.get("offset") == offset and isinstance(staged.get("papers"), list):
-            page_rows = staged["papers"]
+            page_rows = [
+                normalize(row, "arxiv")
+                for row in staged["papers"]
+                if isinstance(row, dict)
+            ]
             staged_total = int(staged.get("server_total") or 0)
             if staged_total >= 10000:
                 raise _ArxivRangeTooLarge(staged_total)
@@ -347,7 +361,7 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
                     )
                     closed_day = day < today
                     payload = {
-                        "schema_version": 2,
+                        "schema_version": channel_for_spec({"type": "arxiv"}).metadata_schema,
                         "source": "arxiv",
                         "category": category,
                         "date": day,
@@ -426,7 +440,7 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
 def _biorxiv_item(item: dict[str, Any]) -> dict[str, Any]:
     doi = clean(item.get("doi"))
     version = clean(item.get("version") or "1")
-    return {
+    return normalize({
         "title": clean(item.get("title")),
         "abstract": clean(item.get("abstract")),
         "authors": clean(item.get("authors")),
@@ -437,7 +451,7 @@ def _biorxiv_item(item: dict[str, Any]) -> dict[str, Any]:
         "category": clean(item.get("category")),
         "version": version,
         "identifiers": {"doi": doi, "biorxiv_version": version},
-    }
+    }, "biorxiv")
 
 
 def _fetch_biorxiv_range(start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -564,7 +578,7 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
                 )
                 closed_day = day < today
                 payload = {
-                    "schema_version": 2,
+                    "schema_version": channel_for_spec({"type": "biorxiv"}).metadata_schema,
                     "source": "biorxiv",
                     "date": day,
                     "fetched_at": now_iso(),
@@ -611,7 +625,12 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
     }
 
 
-def venue_metadata_audit(rows: list[dict[str, Any]], *, require_official_categories: bool = False) -> dict[str, Any]:
+def venue_metadata_audit(
+    rows: list[dict[str, Any]],
+    *,
+    required_fields: tuple[str, ...],
+    require_official_categories: bool = False,
+) -> dict[str, Any]:
     count = len(rows)
     malformed = sum(not isinstance(row, dict) for row in rows)
     identities = [
@@ -629,13 +648,8 @@ def venue_metadata_audit(rows: list[dict[str, Any]], *, require_official_categor
     ]
     abstracted = sum(isinstance(row, dict) and abstract_is_real(row.get("abstract")) for row in rows)
     categorized = sum(isinstance(row, dict) and bool(row.get("categories")) for row in rows)
-    complete = bool(
-        count
-        and not malformed
-        and unique == count
-        and titled == count
-    )
-    complete = complete and abstracted == count
+    required_audit = required_metadata_audit(rows, required_fields)
+    complete = bool(unique == count and required_audit["required_metadata_complete"])
     if require_official_categories:
         complete = complete and categorized == count
     return {
@@ -653,6 +667,7 @@ def venue_metadata_audit(rows: list[dict[str, Any]], *, require_official_categor
         "full_abstract_required": True,
         "official_categories_expected": require_official_categories,
         "metadata_completeness_ok": complete,
+        **required_audit,
     }
 
 
@@ -668,7 +683,6 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
         requested_years = [int(value) for value in source.get("years") or []]
         payload_years = [int(value) for value in payload_source.get("years") or []]
         channel = channel_for_spec(source)
-        minimum = int(source.get("minimum_catalog_records") or 0)
     except (KeyError, TypeError, ValueError) as exc:
         return False, {
             "metadata_completeness_ok": False,
@@ -715,15 +729,22 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
             for row in rows
         )
     )
+    try:
+        receipt_requested_years = [int(value) for value in receipt_data.get("requested_years") or []]
+        receipt_effective_years = [int(value) for value in receipt_data.get("effective_years") or []]
+    except (TypeError, ValueError):
+        receipt_requested_years, receipt_effective_years = [], []
     receipt_binding_ok = (
         receipt_data.get("count") == len(rows)
         and receipt_data.get("discovered_count") == len(rows)
-        and receipt_data.get("requested_years") == requested_years
-        and receipt_data.get("effective_years") == requested_years
+        and receipt_effective_years == requested_years
+        and len(receipt_requested_years) == 1
+        and receipt_requested_years[0] >= expected_year
         and canonical(receipt_data.get("channel")) == venue_id
     )
     audit = venue_metadata_audit(
         rows,
+        required_fields=channel.required_metadata_fields,
         require_official_categories=source.get("require_official_categories") is True,
     )
     audit.update({
@@ -735,56 +756,45 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
         "payload_binding_ok": payload_binding_ok,
         "row_binding_ok": row_binding_ok,
         "receipt_binding_ok": receipt_binding_ok,
-        "minimum_catalog_records": minimum or None,
-        "minimum_catalog_records_ok": not minimum or len(rows) >= minimum,
+        "receipt_requested_years": receipt_requested_years,
+        "receipt_effective_years": receipt_effective_years,
     })
     completion_evidence = (
         receipt_data.get("catalog_completion_evidence")
         if isinstance(receipt_data.get("catalog_completion_evidence"), dict)
         else {}
     )
-    if not completion_evidence:
-        try:
-            legacy_official_count = int(
-                receipt_data.get("official_title_pool_count")
-                or receipt_data.get("official_proceedings_count")
-                or 0
-            )
-        except (TypeError, ValueError):
-            legacy_official_count = 0
-        legacy_proof = clean(receipt_data.get("exhaustion_proof"))
-        if legacy_official_count > 0 and legacy_proof.startswith("official_") and "exhausted" in legacy_proof:
-            completion_evidence = {
-                "kind": "legacy_official_receipt",
-                "observed_count": legacy_official_count,
-            }
-    current_acm_completion_ok = True
-    if venue_id in {"kdd", "sigir", "cikm", "www"} and expected_year >= datetime.now(timezone.utc).year:
+    acm_completion_evidence_ok = True
+    if venue_id in {"kdd", "sigir", "cikm", "www"}:
         evidence_kind = clean(completion_evidence.get("kind"))
         try:
             evidence_count = int(completion_evidence.get("observed_count") or 0)
-            source_candidate_count = int(
-                completion_evidence.get("source_candidate_count") or evidence_count
-            )
+            source_candidate_count = int(completion_evidence.get("source_candidate_count") or 0)
+            evidence_year = int(completion_evidence.get("year") or 0)
         except (TypeError, ValueError):
             evidence_count = 0
             source_candidate_count = 0
-        current_acm_completion_ok = (
+            evidence_year = 0
+        evidence_binding_ok = (
+            canonical(completion_evidence.get("channel")) == venue_id
+            and evidence_year == expected_year
+            and evidence_count == len(rows)
+            and source_candidate_count == len(rows)
+        )
+        acm_completion_evidence_ok = evidence_binding_ok and (
             evidence_kind in {
                 "official_embedded_abstract_proceedings",
                 "official_program",
                 "official_title_pool",
-                "legacy_official_receipt",
             }
-            and evidence_count > 0
-            and source_candidate_count == evidence_count
-        ) or (
-            evidence_kind == "independently_justified_minimum"
-            and minimum > 0
-            and evidence_count >= minimum
+            or (
+                evidence_kind == "stabilized_dblp_catalog"
+                and expected_year < datetime.now(timezone.utc).year
+                and int(completion_evidence.get("source_volume_count") or 0) > 0
+            )
         )
     audit["catalog_completion_evidence"] = completion_evidence or None
-    audit["current_acm_completion_evidence_ok"] = current_acm_completion_ok
+    audit["acm_completion_evidence_ok"] = acm_completion_evidence_ok
     complete = (
         receipt_data.get("status") == "complete"
         and receipt_data.get("complete_catalog") is True
@@ -794,8 +804,7 @@ def _complete_conference_cache(payload: Any, source: dict[str, Any]) -> tuple[bo
         and payload_binding_ok
         and row_binding_ok
         and receipt_binding_ok
-        and current_acm_completion_ok
-        and (not minimum or len(rows) >= minimum)
+        and acm_completion_evidence_ok
         and audit["metadata_completeness_ok"]
     )
     # Older caches could mark a smaller OpenReview subset as the complete
@@ -909,13 +918,10 @@ def validate_plan(plan: Any) -> dict[str, Any]:
             if any(source.get(key) for key in ("queries", "categories", "tracks")):
                 raise ValueError(f"sources[{index}] venue cannot apply topic/category/track filters during acquisition")
             if "minimum_catalog_records" in source:
-                try:
-                    minimum_catalog_records = int(source["minimum_catalog_records"])
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"sources[{index}].minimum_catalog_records must be a positive integer") from exc
-                if minimum_catalog_records < 1:
-                    raise ValueError(f"sources[{index}].minimum_catalog_records must be a positive integer")
-                source["minimum_catalog_records"] = minimum_catalog_records
+                raise ValueError(
+                    f"sources[{index}].minimum_catalog_records is unsupported; "
+                    "catalog completeness must come from the owning channel's structured exhaustion evidence"
+                )
     if workflow["mode"] == "comprehensive" and not request_scope["user_specified_time"] and not request_scope["user_specified_channels"]:
         as_of = date_text(request_scope.get("as_of_date"))
         if not as_of:
@@ -1341,69 +1347,92 @@ def migrate_metadata_caches() -> dict[str, Any]:
 
 
 def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    identity = dict(spec)
-    cache_key = stable_hash(identity)
     kind = clean(spec.get("type")).lower()
     if kind not in SUPPORTED_SOURCE_TYPES:
         raise ValueError(f"Unsupported metadata source type: {kind}")
     if kind == "arxiv":
-        papers, arxiv_receipt = channel_for_spec(spec).fetch_metadata(
+        channel = channel_for_spec(spec)
+        papers, arxiv_receipt = channel.fetch_metadata(
             spec, policy=policy, max_age_days=max_age_days
         )
+        if papers:
+            assert_required_metadata(kind, papers, tuple(channel.required_metadata_fields))
+        arxiv_receipt["required_metadata_fields"] = list(channel.required_metadata_fields)
         return papers, {"status": "cache_hit" if all(item.get("cache_status") == "hit" for item in arxiv_receipt["category_receipts"]) else "cache_miss", "count": len(papers), "details": arxiv_receipt}
     if kind == "biorxiv":
-        papers, biorxiv_receipt = channel_for_spec(spec).fetch_metadata(
+        channel = channel_for_spec(spec)
+        papers, biorxiv_receipt = channel.fetch_metadata(
             spec, policy=policy, max_age_days=max_age_days
         )
+        if papers:
+            assert_required_metadata(kind, papers, tuple(channel.required_metadata_fields))
+        biorxiv_receipt["required_metadata_fields"] = list(channel.required_metadata_fields)
         return papers, {"status": "cache_hit" if biorxiv_receipt["cache_status"] == "hit" else "cache_miss", "count": len(papers), "details": biorxiv_receipt}
-    cache_specs = [spec]
-    cache_paths = [_source_cache_path(item, stable_hash(item)) for item in cache_specs]
-    cache_path = cache_paths[0]
-    legacy_path = METADATA_CACHE_ROOT / f"{cache_key}.json"
-    if not cache_path.exists() and legacy_path.is_file():
-        _move_preserving(legacy_path, cache_path)
-    cached = {}
-    if policy in {"reuse", "only"}:
-        for candidate_path in cache_paths:
-            candidate_payload = read_json(candidate_path, {})
-            if isinstance(candidate_payload, dict) and candidate_payload.get("papers") and (policy == "only" or _cache_fresh(candidate_payload, max_age_days)):
-                cached = candidate_payload
-                cache_path = candidate_path
-                break
-    if policy in {"reuse", "only"} and isinstance(cached, dict) and cached.get("papers"):
-        cached_receipt = cached.get("receipt") if isinstance(cached.get("receipt"), dict) else {}
-        cache_has_required_coverage = (
-            cached_receipt.get("complete_catalog") is True if kind == "venue"
-            else cached_receipt.get("exhausted") is True and cached_receipt.get("truncated") is False and bool(cached_receipt.get("exhaustion_proof")) if kind == "biorxiv"
-            else True
-        )
-        if kind == "venue":
-            cache_has_required_coverage, _audit = channel_for_spec(spec).validate_cache(cached, spec)
-        if cache_has_required_coverage:
-            return cached["papers"], {"status": "cache_hit", "cache_path": str(cache_path), "fetched_at": cached.get("fetched_at"), "count": len(cached["papers"]), "details": cached_receipt}
-    if policy == "only":
-        raise FileNotFoundError(f"No usable metadata cache for source {cache_key}")
     if kind != "venue":
         raise ValueError(f"Unsupported metadata source type: {kind}")
     channel = channel_for_spec(spec)
-    papers, source_receipt = channel.fetch_metadata(spec)
+    selected_cache: dict[str, Any] = {}
+
+    def fetch_exact(runtime_spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        candidate_spec = {
+            key: value for key, value in runtime_spec.items()
+            if not str(key).startswith("_")
+        }
+        candidate_key = stable_hash(candidate_spec)
+        candidate_path = channel.metadata_cache_path(candidate_spec)
+        legacy_path = METADATA_CACHE_ROOT / f"{candidate_key}.json"
+        if policy != "refresh" and not candidate_path.exists() and legacy_path.is_file():
+            _move_preserving(legacy_path, candidate_path)
+        if policy in {"reuse", "only"}:
+            candidate_payload = read_json(candidate_path, {})
+            usable = (
+                isinstance(candidate_payload, dict)
+                and bool(candidate_payload.get("papers"))
+                and (policy == "only" or _cache_fresh(candidate_payload, max_age_days))
+                and channel.validate_cache(candidate_payload, candidate_spec)[0]
+            )
+            if usable:
+                selected_cache.clear()
+                selected_cache.update({
+                    "path": candidate_path,
+                    "payload": candidate_payload,
+                    "spec": candidate_spec,
+                })
+                cached_receipt = candidate_payload.get("receipt")
+                return candidate_payload["papers"], dict(cached_receipt) if isinstance(cached_receipt, dict) else {}
+        if policy == "only":
+            raise FileNotFoundError(f"No usable metadata cache for source {candidate_key}")
+        selected_cache.clear()
+        return channel.metadata_fetcher(runtime_spec)
+
+    papers, source_receipt = channel.fetch_metadata(spec, fetch_exact=fetch_exact)
     if kind == "venue" and source_receipt.get("complete_catalog") is not True:
         raise RuntimeError("Venue adapter did not prove complete-catalog acquisition")
+    effective_years = [int(value) for value in source_receipt.get("effective_years") or []]
+    if len(effective_years) != 1:
+        raise RuntimeError("Venue adapter did not bind exactly one effective year")
+    effective_spec = {**spec, "years": effective_years}
+    cache_path = channel.metadata_cache_path(effective_spec)
+    if selected_cache:
+        cached_payload = selected_cache["payload"]
+        return papers, {
+            "status": "cache_hit",
+            "cache_path": str(selected_cache["path"]),
+            "fetched_at": cached_payload.get("fetched_at"),
+            "count": len(papers),
+            "details": source_receipt,
+        }
     normalized = [normalize(item, kind) for item in papers if isinstance(item, dict) and clean(item.get("title"))]
-    if kind == "venue" and isinstance(source_receipt.get("effective_years"), list) and len(source_receipt["effective_years"]) == 1:
-        effective_spec = dict(spec)
-        effective_spec["years"] = [int(source_receipt["effective_years"][0])]
-        cache_path = _source_cache_path(effective_spec, stable_hash(effective_spec))
     payload = {
-        "schema_version": channel.metadata_schema if channel is not None else 1,
-        "channel": channel.id if channel is not None else kind,
-        "cache_key": cache_key,
-        "source": spec,
+        "schema_version": channel.metadata_schema,
+        "channel": channel.id,
+        "cache_key": stable_hash(effective_spec),
+        "source": effective_spec,
         "fetched_at": now_iso(),
         "papers": normalized,
         "receipt": source_receipt,
     }
-    complete, audit = channel.validate_cache(payload, spec)
+    complete, audit = channel.validate_cache(payload, effective_spec)
     if not complete:
         raise RuntimeError(
             "Conference metadata cannot be cached until its source, year, "

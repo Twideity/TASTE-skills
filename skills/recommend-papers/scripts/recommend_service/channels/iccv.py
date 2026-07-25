@@ -3,7 +3,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf, official_pdf_abstract, values_blob
@@ -39,4 +39,4 @@ def pdf_candidates(paper: dict[str,Any]):
     for event,pid in re.findall(r"openaccess\.thecvf\.com/content/([^/]+)/html/([^\"'<>\s]+)\.html",values_blob(paper)):
         rows.append({"url":f"https://openaccess.thecvf.com/content/{event}/papers/{pid}.pdf","kind":"iccv_cvf_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,8,6,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,8,6,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS,edition_year_parity=1)

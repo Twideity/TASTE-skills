@@ -35,6 +35,7 @@ def data_root() -> Path:
 VENV_ROOT = data_root() / "venv"
 INSTALL_STATE = data_root() / "installation.json"
 OPENREVIEW_ENV = data_root() / "read.env"
+INSTALL_BACKUPS = data_root() / "skill-backups"
 
 
 def venv_python(root: Path) -> Path:
@@ -134,6 +135,19 @@ def unique_sibling(path: Path, label: str) -> Path:
     return candidate
 
 
+def preserve_existing(path: Path) -> Path:
+    INSTALL_BACKUPS.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = INSTALL_BACKUPS / f"{path.name}.backup-{stamp}"
+    counter = 1
+    while backup.exists() or backup.is_symlink():
+        backup = INSTALL_BACKUPS / f"{path.name}.backup-{stamp}-{counter}"
+        counter += 1
+    shutil.move(str(path), str(backup))
+    print(f"Preserved existing skill at {backup}")
+    return backup
+
+
 def read_install_state() -> dict[str, object]:
     try:
         value = json.loads(INSTALL_STATE.read_text(encoding="utf-8"))
@@ -179,14 +193,12 @@ def prepare_copy() -> Path:
 def activate_copy(staging: Path, existing: Path | None = None) -> str:
     backup = None
     if existing and (existing.exists() or existing.is_symlink()):
-        backup = unique_sibling(existing, "backup")
-        existing.rename(backup)
-        print(f"Preserved existing skill at {backup}")
+        backup = preserve_existing(existing)
     try:
         staging.rename(INSTALLED_SKILL)
     except OSError:
         if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
-            backup.rename(INSTALLED_SKILL)
+            shutil.move(str(backup), str(INSTALLED_SKILL))
         raise
     return "existing-copy" if backup else "copy"
 
@@ -199,9 +211,7 @@ def register_skill() -> str:
         return activate_copy(prepare_copy(), INSTALLED_SKILL)
     backup = None
     if INSTALLED_SKILL.exists() or INSTALLED_SKILL.is_symlink():
-        backup = unique_sibling(INSTALLED_SKILL, "backup")
-        INSTALLED_SKILL.rename(backup)
-        print(f"Preserved existing skill at {backup}")
+        backup = preserve_existing(INSTALLED_SKILL)
     if platform.system() == "Windows":
         result = run(["cmd", "/c", "mklink", "/J", str(INSTALLED_SKILL), str(SOURCE_SKILL)], capture=True)
         if result.returncode == 0:
@@ -210,14 +220,14 @@ def register_skill() -> str:
             return activate_copy(prepare_copy())
         except OSError:
             if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
-                backup.rename(INSTALLED_SKILL)
+                shutil.move(str(backup), str(INSTALLED_SKILL))
             raise
     try:
         INSTALLED_SKILL.symlink_to(SOURCE_SKILL, target_is_directory=True)
         return "symlink"
     except OSError:
         if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
-            backup.rename(INSTALLED_SKILL)
+            shutil.move(str(backup), str(INSTALLED_SKILL))
         raise
 
 

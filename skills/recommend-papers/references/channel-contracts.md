@@ -25,15 +25,19 @@ shared body and paper-identity validation before publication.
 | bioRxiv | Exhaustive cursor pagination partitioned into daily shards with version reconciliation | bioRxiv DOI/version PDF | `metadata/biorxiv/<day>.json` |
 
 Conference caches are accepted only when payload/source/cache-key,
-channel/schema/year, receipt counts, unique identities, row venues and any
-minimum catalog size all match; catalog exhaustion and a real abstract for
-every record remain mandatory. A current-year ACM/DBLP-only pool also requires
-an official pool or an independently justified count floor. arXiv and bioRxiv
-shards bind their source,
+channel/schema/effective year, requested/effective-year receipts, catalog
+counts, unique identities, row venues, and every channel-declared required
+field match. Catalog exhaustion and a real abstract for every record remain
+mandatory. ACM-family completion additionally requires structured catalog
+evidence whose channel, year, observed count, and source candidate count bind
+the exact cached corpus; current-year DBLP-only pools remain incomplete. arXiv
+and bioRxiv shards bind their source,
 date/category, identifiers and full abstracts, and distinguish immutable
 closed days from provisional current-day shards. Full-text caches are
 channel-qualified, hashed and acquisition-contract-versioned under
-`fulltext/<channel>/<identity-hash>/`.
+`fulltext/<channel>/<identity-hash>/`. Papers without a registered owning
+channel are rejected before full-text work begins. A selected schema-2 cache
+is upgraded only after local path, PDF, body, and paper-identity validation.
 
 Apply these gates only when the owning channel is selected or during an
 explicit global maintenance command. A missing field from an older receipt is

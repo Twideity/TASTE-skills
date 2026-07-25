@@ -3,7 +3,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf, metadata_authors, metadata_pdf, official_pdf_abstract, values_blob
@@ -45,4 +45,4 @@ def pdf_candidates(paper:dict[str,Any]):
     for year,pid,page_year in re.findall(r"ecva\.net/papers/eccv_(\d{4})/papers_ECCV/html/(\d+)_ECCV_(\d{4})_paper\.php",values_blob(paper),re.I):
         if year==page_year:rows.append({"url":f"https://www.ecva.net/papers/eccv_{year}/papers_ECCV/papers/{int(pid):05d}.pdf","kind":"eccv_ecva_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,16,4,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,16,4,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS,edition_year_parity=0)

@@ -8,12 +8,16 @@ from ..storage import DATA_ROOT, METADATA_CACHE_ROOT
 ID = "arxiv"
 id = ID
 kind = "arxiv"
-METADATA_SCHEMA = 2
+METADATA_SCHEMA = 3
 metadata_schema = METADATA_SCHEMA
 METADATA_WORKERS = 1
 metadata_workers = METADATA_WORKERS
 PDF_WORKERS = 2
 pdf_workers = PDF_WORKERS
+required_metadata_fields = (
+    "title", "abstract", "authors", "published", "year", "venue", "url", "pdf_url",
+    "categories", "identifiers.arxiv_id",
+)
 
 def day_cache_path(category: str, day: str) -> Path:
     safe_category = re.sub(r"[^A-Za-z0-9._-]+", "_", category)

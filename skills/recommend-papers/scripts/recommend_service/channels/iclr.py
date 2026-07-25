@@ -1,7 +1,7 @@
 from __future__ import annotations
 import time
 from typing import Any
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import abstract_is_real, clean, finish
 from .shared import explicit_pdf
@@ -61,4 +61,4 @@ def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"iclr_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; note=clean(ids.get("openreview_id"))
     if note:rows.insert(0,{"url":f"https://openreview.net/pdf?id={note}","kind":"iclr_openreview_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,1,1,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,1,1,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)

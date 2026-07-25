@@ -65,6 +65,7 @@ def catalog_entries() -> list[dict[str, Any]]:
             "metadata_schema": channel.metadata_schema,
             "metadata_workers": channel.metadata_workers,
             "pdf_workers": channel.pdf_workers,
+            "required_metadata_fields": list(channel.required_metadata_fields),
             "require_complete_abstracts": True,
         })
     return entries

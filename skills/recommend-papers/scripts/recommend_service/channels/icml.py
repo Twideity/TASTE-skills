@@ -3,7 +3,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf, metadata_authors, metadata_pdf, official_pdf_abstract, values_blob
@@ -50,4 +50,4 @@ def pdf_candidates(paper:dict[str,Any]):
     for volume,pid in re.findall(r"proceedings\.mlr\.press/(v\d+)/([A-Za-z0-9_.-]+)\.html",values_blob(paper)):
         rows.extend([{"url":f"https://proceedings.mlr.press/{volume}/{pid}/{pid}.pdf","kind":"icml_pmlr_pdf","official_source":SOURCE},{"url":f"https://raw.githubusercontent.com/mlresearch/{volume}/main/assets/{pid}/{pid}.pdf","kind":"icml_pmlr_raw_pdf","official_source":SOURCE}])
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,16,4,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,16,4,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)

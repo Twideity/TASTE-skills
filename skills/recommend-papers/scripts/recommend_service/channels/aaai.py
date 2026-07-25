@@ -3,7 +3,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .conference_common import complete_abstract_catalog
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, checkpointed_details, clean, finish, looks_like_title, response, worker_count
 from .shared import explicit_pdf
@@ -49,4 +49,4 @@ def fetch_metadata(spec):
     checkpointed_details(spec,rows,adapter="aaai_ojs",enrich=_detail,workers=worker_count(spec,8))
     return finish(spec,rows,adapter="aaai_ojs",requests=requests,proof="official_aaai_ojs_issues_exhausted_and_all_details_enriched",discovered_count=discovered_count)
 def pdf_candidates(paper:dict[str,Any]): return explicit_pdf(paper,"aaai_ojs_pdf",SOURCE)
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,8,3,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,8,3,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)

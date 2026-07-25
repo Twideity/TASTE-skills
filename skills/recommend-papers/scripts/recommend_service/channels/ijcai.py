@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import Channel
+from .base import CONFERENCE_METADATA_FIELDS, Channel
 from .acm_shared import exact_identity_enrich
 from .conference_common import complete_abstract_catalog
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, clean, finish, looks_like_title, response, worker_count
@@ -76,4 +76,4 @@ def pdf_candidates(paper:dict[str,Any]):
     for year,pid in re.findall(r"ijcai\.org/proceedings/(\d{4})/(\d+)",values_blob(paper)):
         rows.append({"url":f"https://www.ijcai.org/proceedings/{year}/{int(pid):04d}.pdf","kind":"ijcai_official_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,2,8,4,SOURCE,complete_abstract_catalog,pdf_candidates)
+CHANNEL=Channel(ID,"conference",fetch_metadata,3,8,4,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)

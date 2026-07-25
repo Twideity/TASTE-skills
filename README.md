@@ -16,7 +16,7 @@ From the repository root, run:
 python install.py
 ```
 
-The installer finds Python 3.10+, creates a private virtual environment outside the repository, installs dependencies, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing installations are reused; conflicting installations are preserved as timestamped backups.
+The installer finds Python 3.10+, creates a private virtual environment outside the repository, installs dependencies, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing installations are reused; conflicting installations are preserved in the external application-data `skill-backups` directory.
 
 In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the installed skill does not appear.
 
@@ -248,7 +248,7 @@ Released under the [MIT License](LICENSE).
 python install.py
 ```
 
-安装器会自动寻找Python 3.10以上版本，在仓库外创建私有虚拟环境、安装依赖、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突安装会先保存为带时间戳的备份。
+安装器会自动寻找Python 3.10以上版本，在仓库外创建私有虚拟环境、安装依赖、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突安装会先保存到外部应用数据目录的`skill-backups`中。
 
 在Codex中使用`/skills`或输入`$recommend-papers`。安装后如未显示，请重启Codex。
 

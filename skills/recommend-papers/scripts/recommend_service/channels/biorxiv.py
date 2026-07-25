@@ -7,12 +7,16 @@ from ..storage import DATA_ROOT, METADATA_CACHE_ROOT
 ID = "biorxiv"
 id = ID
 kind = "biorxiv"
-METADATA_SCHEMA = 2
+METADATA_SCHEMA = 3
 metadata_schema = METADATA_SCHEMA
 METADATA_WORKERS = 1
 metadata_workers = METADATA_WORKERS
 PDF_WORKERS = 2
 pdf_workers = PDF_WORKERS
+required_metadata_fields = (
+    "title", "abstract", "authors", "published", "year", "venue", "url", "pdf_url",
+    "identifiers.doi", "identifiers.biorxiv_version",
+)
 
 def day_cache_path(day: str) -> Path:
     return METADATA_CACHE_ROOT / ID / f"{day}.json"

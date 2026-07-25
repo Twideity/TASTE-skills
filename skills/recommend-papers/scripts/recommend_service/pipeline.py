@@ -82,6 +82,11 @@ def _metadata_coverage_notices(receipts: list[dict[str, Any]]) -> list[dict[str,
     notices: list[dict[str, Any]] = []
     for receipt in receipts:
         source = receipt.get("source") if isinstance(receipt.get("source"), dict) else {}
+        effective_source = (
+            receipt.get("effective_source")
+            if isinstance(receipt.get("effective_source"), dict)
+            else source
+        )
         coverage = receipt.get("field_coverage") if isinstance(receipt.get("field_coverage"), dict) else {}
         total = int(coverage.get("record_count") or 0)
         if total <= 0:
@@ -95,7 +100,7 @@ def _metadata_coverage_notices(receipts: list[dict[str, Any]]) -> list[dict[str,
                 "kind": f"{field}_incomplete",
                 "source_index": receipt.get("index"),
                 "venue": clean(source.get("venue_id") or source.get("venue")),
-                "year": int((source.get("years") or [0])[0] or 0),
+                "year": int((effective_source.get("years") or [0])[0] or 0),
                 "field": field,
                 "record_count": total,
                 "present_count": present,
@@ -134,9 +139,17 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
             papers, source_receipt = fetch_source(spec, policy=policy, max_age_days=max_age_days)
             details = source_receipt.get("details") if isinstance(source_receipt, dict) else None
             coverage_status = details.get("status") if isinstance(details, dict) else "complete"
+            effective_source = dict(spec)
+            if (
+                clean(spec.get("type")).lower() == "venue"
+                and isinstance(details, dict)
+                and len(details.get("effective_years") or []) == 1
+            ):
+                effective_source["years"] = [int(details["effective_years"][0])]
             row = {
                 "index": index,
                 "source": spec,
+                "effective_source": effective_source,
                 "status": coverage_status,
                 "paper_count": len(papers),
                 "field_coverage": _source_field_coverage(papers),
@@ -319,12 +332,23 @@ def build_random_venue_shortlist(run_dir: Path, per_venue: int, seed: int | None
     if per_venue < 1:
         raise ValueError("--per-venue must be a positive integer")
 
+    source_receipts = (
+        metadata.get("source_receipts")
+        if isinstance(metadata.get("source_receipts"), list)
+        else []
+    )
     venue_sources: list[tuple[str, int]] = []
     for index, source in enumerate(plan.get("sources") or []):
         if clean(source.get("type")).lower() != "venue":
             raise ValueError("random-venue-shortlist supports venue-only plans")
         venue = canonical_channel(source.get("venue_id") or source.get("venue"))
-        years = source.get("years") or []
+        source_receipt = source_receipts[index] if index < len(source_receipts) else {}
+        effective_source = (
+            source_receipt.get("effective_source")
+            if isinstance(source_receipt, dict) and isinstance(source_receipt.get("effective_source"), dict)
+            else source
+        )
+        years = effective_source.get("years") or []
         if not venue or len(years) != 1:
             raise ValueError(f"sources[{index}] must identify exactly one venue and year")
         key = (venue, int(years[0]))
