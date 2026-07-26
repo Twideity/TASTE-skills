@@ -13,6 +13,50 @@ from .metadata import clean
 from .storage import now_iso, read_json, require_run, stable_hash, update_run, write_json, write_text
 
 MAX_CLAUDE_CONCURRENCY = 16
+_READER_SECRET_ENV = {
+    "OPENREVIEW_USERNAME", "OPENREVIEW_PASSWORD",
+    "RECOMMEND_PAPERS_OPENREVIEW_ENV_FILE",
+    "OPENALEX_API_KEY", "OPENAIRE_ACCESS_TOKEN",
+    "SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY",
+}
+_READER_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "read_markdown": {"type": "string"},
+        "receipt": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string"},
+                "paper_id": {"type": "string"},
+                "title": {"type": "string"},
+                "source": {"type": "string"},
+                "subagent_deep_read": {"type": "boolean"},
+                "article_markdown_path": {"type": "string"},
+                "abstract_sentence_map": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_sha256": {"type": "string"},
+                            "translation_zh": {"type": "string"},
+                        },
+                        "required": ["source_sha256", "translation_zh"],
+                        "additionalProperties": False,
+                    },
+                },
+                "deep_read_audit": {"type": "object"},
+            },
+            "required": [
+                "status", "paper_id", "title", "source",
+                "subagent_deep_read", "article_markdown_path",
+                "abstract_sentence_map", "deep_read_audit",
+            ],
+            "additionalProperties": True,
+        },
+    },
+    "required": ["read_markdown", "receipt"],
+    "additionalProperties": False,
+}
 
 
 def find_claude() -> str:
@@ -65,9 +109,58 @@ def _repair_suffix(run_dir: Path, identity: str) -> str:
     listed = "\n".join(f"- {error}" for error in errors)
     return f"""
 
-这是一次全新的 Claude 最小质量修复调用。本段覆盖前文的首次精读要求：先完整读取已有 read.md，只修复下列验证错误；保留所有已经正确的科学内容，不得借机重写整篇。修改后更新同一个 receipt 的 read_sha256 和其他受影响字段：
+这是一次全新的 Claude 最小质量修复调用。本段覆盖前文的首次精读要求：先完整读取已有 read.md，只修复下列验证错误；保留所有已经正确的科学内容，不得借机重写整篇。修改同一个 receipt 的受影响内容字段，确定性路径与哈希由后端重新绑定：
 {listed}
 """
+
+
+def _reader_command(
+    claude: str,
+    item: dict[str, Any],
+    paper_dir: Path,
+    full_text_path: Path,
+) -> list[str]:
+    local_pdf_path = Path(clean(item.get("local_pdf_path"))).expanduser()
+    readable_directories = {paper_dir, full_text_path.parent}
+    if str(local_pdf_path) != "." and local_pdf_path.is_file():
+        readable_directories.add(local_pdf_path.parent)
+    rules = [f"Read({directory}/**)" for directory in sorted(readable_directories, key=str)]
+    command = [
+        claude,
+        "-p",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--no-chrome",
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "Read",
+        "--allowedTools",
+        ",".join(rules),
+        "--json-schema",
+        json.dumps(_READER_OUTPUT_SCHEMA, ensure_ascii=True, separators=(",", ":")),
+        "--output-format",
+        "json",
+    ]
+    for directory in sorted(readable_directories, key=str):
+        if directory != paper_dir:
+            command.extend(["--add-dir", str(directory)])
+    return command
+
+
+def _reader_output(value: str) -> dict[str, Any]:
+    payload = json.loads(value)
+    structured = payload.get("structured_output") if isinstance(payload, dict) else None
+    if not isinstance(structured, dict) and isinstance(payload, dict):
+        result = payload.get("result")
+        structured = json.loads(result) if isinstance(result, str) else None
+    if (
+        not isinstance(structured, dict)
+        or not isinstance(structured.get("read_markdown"), str)
+        or not isinstance(structured.get("receipt"), dict)
+    ):
+        raise ValueError("Claude did not return the required structured read output")
+    return structured
 
 
 def _run_one(claude: str, item: dict[str, Any], timeout_sec: int, repair_suffix: str) -> dict[str, Any]:
@@ -76,21 +169,11 @@ def _run_one(claude: str, item: dict[str, Any], timeout_sec: int, repair_suffix:
     prompt_path = Path(clean(item.get("prompt_path"))).expanduser()
     prompt = prompt_path.read_text(encoding="utf-8") + repair_suffix
     full_text_path = Path(clean(item.get("full_text_path"))).expanduser()
-    command = [
-        claude,
-        "-p",
-        "--permission-mode",
-        "bypassPermissions",
-        "--output-format",
-        "json",
-        "--disallowedTools",
-        "Agent,Task,EnterWorktree,ExitWorktree",
-        "--add-dir",
-        str(paper_dir),
-    ]
-    if full_text_path.parent != paper_dir:
-        command.extend(["--add-dir", str(full_text_path.parent)])
-    environment = os.environ.copy()
+    command = _reader_command(claude, item, paper_dir, full_text_path)
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key not in _READER_SECRET_ENV
+    }
     temp_dir = paper_dir / "tmp"
     temp_dir.mkdir(parents=True, exist_ok=True)
     environment.update({"TMPDIR": str(temp_dir), "TMP": str(temp_dir), "TEMP": str(temp_dir)})
@@ -112,6 +195,10 @@ def _run_one(claude: str, item: dict[str, Any], timeout_sec: int, repair_suffix:
         read_path = Path(clean(item.get("read_path"))).expanduser()
         failure_text = f"{process.stdout}\n{process.stderr}".lower()
         unavailable = process.returncode != 0 and any(token in failure_text for token in ("not logged in", "authentication", "unauthorized", "api key", "credit balance"))
+        if process.returncode == 0:
+            output = _reader_output(process.stdout)
+            write_text(read_path, output["read_markdown"].rstrip() + "\n")
+            write_json(receipt_path, output["receipt"])
         success = process.returncode == 0 and receipt_path.is_file() and read_path.is_file()
         return {
             "identity": item.get("identity"),

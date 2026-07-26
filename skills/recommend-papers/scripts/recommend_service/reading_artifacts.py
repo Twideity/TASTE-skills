@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .channels.identifiers import CONFERENCE_IDS, canonical
 from .fulltext import cache_directory
 from .metadata import clean
 from .storage import now_iso, read_json, require_run, safe_write_target, stable_hash, update_run, write_json, write_text
@@ -88,10 +89,9 @@ def _sha256_text(value: str) -> str:
 def _source_label(item: dict[str, Any], paper: dict[str, Any]) -> str:
     source = clean(paper.get("venue") or paper.get("source") or item.get("source")) or "来源未提供"
     published = clean(paper.get("published") or paper.get("year") or item.get("published"))
-    conference_key = re.sub(r"[^a-z0-9]+", "", source.lower())
-    conference_keys = {"neurips", "nips", "iclr", "icml", "sigkdd", "kdd", "sigir", "cikm", "aaai", "iccv", "www", "cvpr", "acl", "ijcai", "eccv", "emnlp"}
+    conference_key = canonical(source)
     year_match = re.search(r"\b(?:19|20)\d{2}\b", published)
-    source_date = year_match.group(0) if conference_key in conference_keys and year_match else published
+    source_date = year_match.group(0) if conference_key in CONFERENCE_IDS and year_match else published
     return f"{source} {source_date}".strip()
 
 
@@ -121,8 +121,6 @@ def _normalize_read_artifacts(
     read_path: Path,
     receipt_path: Path,
     item: dict[str, Any],
-    *,
-    relocated: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Apply the upstream metadata repair and keep the machine receipt truthful."""
     text = read_path.read_text(encoding="utf-8", errors="replace")
@@ -136,18 +134,36 @@ def _normalize_read_artifacts(
         receipt = {}
     paper = item.get("paper") if isinstance(item.get("paper"), dict) else {}
     audit = receipt.get("deep_read_audit") if isinstance(receipt.get("deep_read_audit"), dict) else {}
+    fingerprints = _fingerprints(item)
+    source_abstract = _source_abstract(paper)
     current_title = clean(paper.get("title") or item.get("title"))
     receipt_title = clean(receipt.get("title"))
     if receipt_title and _normalized_title(receipt_title) == _normalized_title(old_heading):
         receipt["title"] = current_title
     if clean(receipt.get("source")):
         receipt["source"] = clean(paper.get("venue") or paper.get("source") or item.get("source"))
-    if relocated:
-        receipt["article_markdown_path"] = str(read_path)
-        audit["article_markdown_path"] = str(read_path)
+    receipt["article_markdown_path"] = str(read_path)
+    audit.update({
+        "article_markdown_path": str(read_path),
+        "text_path": str(Path(clean(item.get("text_path"))).expanduser()),
+        "full_text_sha256": fingerprints["full_text_sha256"],
+        "source_abstract_sha256": _sha256_text(source_abstract),
+        "read_sha256": _sha256_text(normalized),
+    })
+    sentence_map = receipt.get("abstract_sentence_map")
+    source_sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?])\s+", source_abstract)
+        if part.strip()
+    ]
+    if isinstance(sentence_map, list) and len(sentence_map) == len(source_sentences):
+        receipt["abstract_sentence_map"] = [
+            {**row, "source_sha256": _sha256_text(source)}
+            if isinstance(row, dict) else row
+            for source, row in zip(source_sentences, sentence_map)
+        ]
     if normalized != text:
         audit["deterministic_metadata_normalization"] = True
-        audit["read_sha256"] = _sha256_text(normalized)
     receipt["deep_read_audit"] = audit
     write_json(receipt_path, receipt)
     return normalized, receipt
@@ -182,11 +198,9 @@ def _deep_read_prompt(item: dict[str, Any]) -> str:
 - 本地 PDF（如存在）：`{item.get('local_pdf_path') or '未提供'}`
 - 本任务说明：`{item.get('prompt_path')}`
 
-只允许写入以下两个文件，不得在工作区或论文目录写其他文件：
-- `{item.get('read_path')}`
-- `{item.get('receipt_path')}`
+不得调用写文件工具。最终严格返回结构化对象：`read_markdown` 是完整 read.md 文本，`receipt` 是回执对象；后端只会把它们写入 `{item.get('read_path')}` 和 `{item.get('receipt_path')}`。
 
-必须从头到尾分块检查全文，不能只读摘要、开头或搜索片段。完成后 `evidence_chars` 必须不少于 {int(item.get('full_text_chars') or 0)}，并绑定给定 SHA-256。科学内容只写入 read.md；receipt 只写机器状态、哈希、路径和逐句摘要翻译映射。
+必须从头到尾分块检查全文，不能只读摘要、开头或搜索片段。完成后 `evidence_chars` 必须不少于 {int(item.get('full_text_chars') or 0)}，并绑定给定 SHA-256。科学内容只放在 `read_markdown`；`receipt` 只放机器状态、哈希、路径和逐句摘要翻译映射。
 
 read.md 必须严格使用：
 # {item.get('title')}
@@ -212,7 +226,7 @@ receipt JSON 必须满足：
 - `status="complete"`, `paper_id="{item.get('paper_id')}"`, `title="{item.get('title')}"`, `source="{source}"`, `subagent_deep_read=true`, `article_markdown_path="{item.get('read_path')}"`。
 - `abstract_sentence_map` 按 source_abstract 原句顺序提供 `source_sha256` 与 `translation_zh`。
 - `deep_read_audit.mode="dedicated_claude_subagent"`, `subagent_used=true`, `status="complete"`, `text_path="{item.get('full_text_path')}"`, `evidence_chars` 覆盖全文，`article_markdown_path` 为上述 read.md，`article_markdown_written=true`。
-- `deep_read_audit.full_text_sha256="{item.get('full_text_sha256')}"`, `source_abstract_sha256="{item.get('source_abstract_sha256')}"`，并在写完 read.md 后计算准确的 `read_sha256`。
+- `deep_read_audit.full_text_sha256="{item.get('full_text_sha256')}"`, `source_abstract_sha256="{item.get('source_abstract_sha256')}"`；后端会在写完后重新绑定确定性路径与哈希。
 """
 
 
@@ -237,7 +251,7 @@ def prepare_reads(run_dir: Path) -> dict[str, Any]:
             write_text(target, cached_md.read_text(encoding="utf-8"))
             receipt_target = paper_dir / "read_receipt.json"
             write_json(receipt_target, read_json(cached_receipt, {}))
-            _normalize_read_artifacts(target, receipt_target, item, relocated=True)
+            _normalize_read_artifacts(target, receipt_target, item)
             restored.append({"identity": item.get("identity"), "read_path": str(target), "receipt_path": str(receipt_target), "cache": "hit"})
         else:
             paper = item.get("paper") if isinstance(item.get("paper"), dict) else {}

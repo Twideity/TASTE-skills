@@ -1,14 +1,88 @@
 from __future__ import annotations
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from bs4 import BeautifulSoup
-from .base import CONFERENCE_METADATA_FIELDS, Channel
-from .conference_common import complete_abstract_catalog
-from .runtime import abstract_is_real, catalog_response, checkpointed_details, clean, finish, looks_like_title, response, worker_count
+from .base import PRESENTATION_METADATA_FIELDS
+from .fulltext_common import identity_validator
+from .registration import conference_channel
+from .runtime import IncompleteCatalogError, abstract_is_real, catalog_response, checkpointed_details, clean, finish, response, set_presentation_type, set_track, worker_count
 from .shared import explicit_pdf, metadata_authors, metadata_pdf, official_pdf_abstract, values_blob
 from ..http import receipt
 ID="icml"; SOURCE="ICML / PMLR / OpenReview"
+FULLTEXT_IDENTIFIERS=("doi","openreview_id")
+FULLTEXT_HOSTS=("proceedings.mlr.press","pmlr.press","icml.cc","openreview.net","raw.githubusercontent.com")
+FULLTEXT_OFFICIAL_KINDS=("icml_official_pdf","icml_pmlr_pdf","icml_pmlr_raw_pdf")
+REQUIRED_METADATA_FIELDS=(*PRESENTATION_METADATA_FIELDS,)
+FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openalex_doi","unpaywall_doi","semantic_scholar_title","hal_title","arxiv_title","chatpaper_openreview","openreview_authenticated")
+FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
+
+def _title_key(value):return re.sub(r"[^a-z0-9]+"," ",clean(value).lower()).strip()
+def _url_key(value):return urlparse(clean(value)).path.rstrip("/").lower()
+def _track_from_source(source_url):
+    source=clean(source_url)
+    parsed=urlparse(source)
+    group=unquote((parse_qs(parsed.query).get("id") or [""])[0])
+    if group:
+        token=group.rsplit("/",1)[-1]
+        return {"Conference":"Conference","Position_Paper_Track":"Position Paper Track"}.get(token,clean(token.replace("_"," ")))
+    if source.upper().startswith("TMLR-"):return "TMLR"
+    if source.upper().startswith("ANN-STATS-"):return "ANN-STATS"
+    match=re.search(r"/JmlrOrg/(v\d+)$",source,re.I)
+    if match:return f"JMLR {match.group(1)}"
+    return ""
+
+def _official_events(year,list_url):
+    events_url=f"https://icml.cc/static/virtual/data/icml-{year}-orals-posters.json"
+    events_response=catalog_response(events_url,label="ICML presentation metadata",year=year,timeout=120)
+    payload=events_response.json(); events=payload.get("results") if isinstance(payload,dict) else None
+    if not isinstance(events,list) or not events:
+        raise IncompleteCatalogError(f"ICML {year} official presentation JSON has no results")
+    poster_path=re.compile(rf"/virtual/{year}/poster/[^/]+",re.I)
+    poster_events=[
+        item for item in events
+        if isinstance(item,dict)
+        and poster_path.fullmatch(_url_key(urljoin(list_url,clean(item.get("virtualsite_url")))))
+    ]
+    if not poster_events:
+        raise IncompleteCatalogError(f"ICML {year} official presentation JSON has no poster-base events")
+    by_id={str(item.get("id")):item for item in poster_events if clean(item.get("id"))}
+    by_url={_url_key(urljoin(list_url,clean(item.get("virtualsite_url")))):item for item in poster_events if clean(item.get("virtualsite_url"))}
+    by_title={}
+    for item in poster_events:
+        by_title.setdefault(_title_key(item.get("name")),[]).append(item)
+    def presentation_type(item):
+        value=clean(item.get("event_type") or item.get("eventtype")).lower()
+        if "oral" in value:return "oral"
+        if "spotlight" in value or "highlight" in value:return "spotlight"
+        return "poster"
+    presentations={str(item.get("id")):presentation_type(item) for item in poster_events if clean(item.get("id"))}
+    presentation_sources={str(item.get("id")):"icml_official_poster_base_event" for item in poster_events if clean(item.get("id"))}
+    rank={"poster":1,"spotlight":2,"oral":3}; unmapped=[]
+    for item in events:
+        if not isinstance(item,dict):continue
+        item_id=str(item.get("id"))
+        if item_id in by_id:continue
+        event_type=clean(item.get("event_type") or item.get("eventtype")).lower()
+        presentation="oral" if "oral" in event_type else "spotlight" if "spotlight" in event_type or "highlight" in event_type else ""
+        if not presentation:continue
+        matches=[str(value) for value in item.get("related_events_ids") or [] if str(value) in by_id]
+        if not matches:
+            candidates=by_title.get(_title_key(item.get("name"))) or []
+            matches=[str(candidates[0].get("id"))] if len(candidates)==1 else []
+        if len(matches)!=1:
+            unmapped.append(clean(item.get("name")) or str(item.get("id")))
+            continue
+        event_id=matches[0]
+        if rank[presentation]>rank[presentations[event_id]]:
+            presentations[event_id]=presentation
+            presentation_sources[event_id]="icml_official_related_event"
+    if unmapped:
+        raise IncompleteCatalogError(
+            f"ICML {year} oral/spotlight events do not map to one poster-base paper: "
+            f"count={len(unmapped)}, examples={unmapped[:5]}"
+        )
+    return poster_events,by_url,by_title,presentations,presentation_sources,receipt(events_response)
 
 def _marker(text,start,ends):
     lines=[clean(line) for line in text.splitlines() if clean(line)]; body=[]; started=False; stops={clean(x).lower() for x in ends}
@@ -26,7 +100,11 @@ def _marker(text,start,ends):
 def _detail(row):
     r=response(row["url"],timeout=30); s=BeautifulSoup(r.text,"html.parser"); text=s.get_text("\n",strip=True)
     meta=s.find("meta",attrs={"name":"citation_abstract"})
-    row["abstract"]=clean(meta.get("content")) if meta else _marker(text,"Abstract",["Video","Poster","Chat","BibTeX"])
+    row["abstract"]=clean(meta.get("content")) if meta else _marker(
+        text,
+        "Abstract",
+        ["Lay Summary", "Video", "Poster", "Chat", "BibTeX"],
+    )
     row["authors"]=metadata_authors(s)
     row["pdf_url"]=metadata_pdf(s,r.url) or row.get("pdf_url","")
     if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_icml_pdf")
@@ -34,20 +112,51 @@ def _detail(row):
 
 def fetch_metadata(spec):
     year=int(spec["years"][0]); list_url=f"https://icml.cc/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ICML",year=year,timeout=90,not_found_is_authoritative=True)
-    s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set()
+    poster_events,events_by_url,events_by_title,presentations,presentation_sources,events_receipt=_official_events(year,list_url)
+    s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set(); matched_event_ids=set()
+    paper_path=re.compile(rf"/virtual/{year}/(?:poster|oral|paper|spotlight)/[^/]+",re.I)
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
-        if not any(x in href for x in ("/poster/","/oral/","/paper/","/spotlight/")) or url in discovered: continue
+        if not paper_path.fullmatch(_url_key(url)) or url in discovered: continue
+        if not title:raise IncompleteCatalogError(f"ICML {year} official paper entry has an empty title: {url}")
         discovered.add(url)
-        if not looks_like_title(title): continue
-        seen.add(url); presentation=next((label for marker,label in (("/oral/","oral"),("/spotlight/","spotlight"),("/poster/","poster")) if marker in href),"paper")
-        rows.append({"title":title,"abstract":"","authors":[],"published":f"{year}-01-01","year":year,"url":url,"pdf_url":"","venue":"ICML","categories":[],"presentation_type":presentation,"identifiers":{},"metadata":{"official_index":list_url,"presentation_type":presentation}})
+        event=events_by_url.get(_url_key(url))
+        if event is None:
+            candidates=events_by_title.get(_title_key(title)) or []
+            event=candidates[0] if len(candidates)==1 else None
+        if event is None:
+            raise IncompleteCatalogError(f"ICML {year} virtual paper has no unique official event record: {title}")
+        event_id=str(event.get("id")); matched_event_ids.add(event_id); source_url=clean(event.get("sourceurl")); track=_track_from_source(source_url)
+        paper_url=clean(event.get("paper_url") or event.get("paperurl")); paper_pdf_url=clean(event.get("paper_pdf_url") or event.get("paperpdfurl"))
+        openreview_match=re.search(r"openreview\.net/(?:forum|pdf)\?id=([A-Za-z0-9_-]+)",f"{paper_url} {paper_pdf_url}",re.I)
+        row={"title":title,"abstract":"","authors":[],"published":"","year":year,"url":url,"pdf_url":paper_pdf_url,"venue":"ICML","categories":[clean(event.get("topic"))] if clean(event.get("topic")) else [],"identifiers":{"openreview_id":openreview_match.group(1) if openreview_match else ""},"metadata":{"official_index":list_url,"icml_event_id":event_id,"icml_source_url":source_url,"official_paper_url":paper_url,"official_paper_pdf_url":paper_pdf_url,"decision":clean(event.get("decision")),"related_event_ids":event.get("related_events_ids") or []}}
+        if not set_track(row,track,source="icml_official_event_sourceurl"):
+            raise IncompleteCatalogError(f"ICML {year} event has an unknown official source track: {source_url}")
+        set_presentation_type(row,presentations.get(event_id),source=presentation_sources.get(event_id))
+        seen.add(url); rows.append(row)
+    if len(matched_event_ids)!=len(poster_events):
+        missing=[clean(item.get("name")) for item in poster_events if str(item.get("id")) not in matched_event_ids]
+        raise IncompleteCatalogError(
+            f"ICML {year} official poster-base catalog does not match the virtual index: "
+            f"events={len(poster_events)}, matched={len(matched_event_ids)}, examples={missing[:5]}"
+        )
     checkpointed_details(spec,rows,adapter="icml_official_virtual",enrich=_detail,workers=worker_count(spec,16))
-    return finish(spec,rows,adapter="icml_official_virtual",requests=[receipt(r)],proof="official_icml_virtual_index_exhausted_and_all_details_enriched",discovered_count=len(discovered))
+    return finish(spec,rows,adapter="icml_official_virtual",requests=[receipt(r),events_receipt],proof="official_icml_virtual_index_and_event_catalog_exhausted_and_all_details_enriched",discovered_count=len(discovered))
 
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"icml_official_pdf",SOURCE)
     for volume,pid in re.findall(r"proceedings\.mlr\.press/(v\d+)/([A-Za-z0-9_.-]+)\.html",values_blob(paper)):
         rows.extend([{"url":f"https://proceedings.mlr.press/{volume}/{pid}/{pid}.pdf","kind":"icml_pmlr_pdf","official_source":SOURCE},{"url":f"https://raw.githubusercontent.com/mlresearch/{volume}/main/assets/{pid}/{pid}.pdf","kind":"icml_pmlr_raw_pdf","official_source":SOURCE}])
     return list({r["url"]:r for r in rows}.values())
-CHANNEL=Channel(ID,"conference",fetch_metadata,3,16,4,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)
+CHANNEL=conference_channel(
+    channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
+    metadata_schema=4,metadata_workers=16,pdf_workers=4,
+    required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
+    fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
+    official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
+    fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
+    primary_identifiers=FULLTEXT_IDENTIFIERS,
+    official_fulltext_hosts=FULLTEXT_HOSTS,
+    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    owner_hosts=("proceedings.mlr.press","pmlr.press","icml.cc"),venue_tokens=("icml",),
+)

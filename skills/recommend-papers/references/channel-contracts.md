@@ -1,55 +1,37 @@
-# Channel ownership
+# Channel contracts
 
-These are production contracts, not availability checks. Each metadata route
-must exhaust the requested edition/date range, provide real abstracts, pass its
-channel validator, and only then publish a cache. Full text always passes the
-shared body and paper-identity validation before publication.
+Select only registered channels. Each selected conference must return a complete effective edition bound to the requested year, and each preprint channel must return its complete requested date range, with real abstracts before topical scoring. The backend owns crawling, retries, validation, and cache reuse; Codex owns channel selection and checks the final source receipt before continuing.
 
-| Channel | Complete metadata and abstract route | First official full-text route | Cache namespace |
-|---|---|---|---|
-| NeurIPS/NIPS | NeurIPS proceedings index, then every official abstract page using TASTE's marker parser | Deterministic NeurIPS paper PDF | `metadata/neurips/<year>.json` |
-| ICLR | Exhaustive OpenReview `venueid` pagination through the shared OpenReview gate | OpenReview attachment/direct PDF | `metadata/iclr/<year>.json` |
-| ICML | ICML virtual paper index, every paper detail page; PMLR/OpenReview identifiers remain full-text fallbacks | ICML/PMLR/OpenReview official PDF | `metadata/icml/<year>.json` |
-| KDD | Official/DBLP complete title pool plus exact-identity TASTE-style abstract enrichment and resumable checkpoints | ACM DOI PDF | `metadata/kdd/<year>.json` |
-| SIGIR | Official proceedings/program pool plus exact-identity enrichment and resumable checkpoints | ACM DOI PDF | `metadata/sigir/<year>.json` |
-| CIKM | Official proceedings when complete, otherwise complete title pool plus exact-identity enrichment | ACM DOI PDF | `metadata/cikm/<year>.json` |
-| AAAI | All matching official AAAI OJS issues and every article detail page | OJS article PDF | `metadata/aaai/<year>.json` |
-| ICCV | CVF Open Access index and every paper detail page | CVF paper PDF | `metadata/iccv/<year>.json` |
-| WWW | Official schedule/accepted pool plus DBLP merge and exact-identity enrichment | ACM DOI PDF | `metadata/www/<year>.json` |
-| CVPR | CVF Open Access index and every paper detail page | CVF paper PDF | `metadata/cvpr/<year>.json` |
-| ACL | Complete ACL Anthology yearly XML; missing XML/detail abstracts use the official PDF | ACL Anthology PDF | `metadata/acl/<year>.json` |
-| IJCAI | Official proceedings index plus resumable official-PDF abstract extraction; accepted-paper page is the pre-proceedings route | Deterministic IJCAI PDF | `metadata/ijcai/<year>.json` |
-| ECCV | ECVA virtual index and every paper detail page | Deterministic ECVA archive PDF | `metadata/eccv/<year>.json` |
-| EMNLP | Complete matching ACL Anthology XML volumes; missing XML/detail abstracts use the official PDF | ACL Anthology PDF | `metadata/emnlp/<year>.json` |
-| arXiv | Exhaustive category/date Atom pagination partitioned into closed-day shards | arXiv official PDF | `metadata/arxiv/<category>/<day>.json` |
-| bioRxiv | Exhaustive cursor pagination partitioned into daily shards with version reconciliation | bioRxiv DOI/version PDF | `metadata/biorxiv/<day>.json` |
+| Channel | Complete metadata route | First official full-text route |
+|---|---|---|
+| NeurIPS/NIPS | Official proceedings and paper pages, joined with official event data for scientific track and oral/spotlight/poster classification | NeurIPS proceedings PDF |
+| ICLR | Exhaustive OpenReview accepted-note pagination; official venue data supplies track and oral/spotlight/poster classification | OpenReview attachment or direct PDF |
+| ICML | Official virtual paper index, detail pages, and event graph for track and oral/spotlight/poster classification | ICML or PMLR PDF, then OpenReview |
+| KDD | Official cycle/track paper catalog with exact-identity abstract enrichment | ACM DOI PDF |
+| SIGIR | Official program/proceedings with program track and exact-identity abstract enrichment | ACM DOI PDF |
+| CIKM | Official proceedings/program with session track and exact-identity abstract enrichment | ACM DOI PDF |
+| AAAI | Every matching official OJS issue and article page; the article section is the track | OJS article PDF |
+| ICCV | CVF Open Access index and every paper page; the collection identifies the main-conference track | CVF paper PDF |
+| WWW | Official accepted/program paper containers across tracks, excluding explicitly labeled non-paper program items, with a closed set of official title identities and exact-identity enrichment | ACM DOI PDF |
+| CVPR | CVF Open Access index and every paper page; the collection identifies the main-conference track | CVF paper PDF |
+| ACL | Complete ACL Anthology yearly XML; the owning volume identifies the track | ACL Anthology PDF |
+| IJCAI | Official track pages or proceedings sections and every proceedings paper | IJCAI proceedings PDF |
+| ECCV | ECVA virtual index and every paper page; the collection identifies the main-conference track | ECVA proceedings PDF |
+| EMNLP | Complete matching ACL Anthology main and Findings collections; the owning volume identifies the track | ACL Anthology PDF |
+| arXiv | Exhaustive Atom pagination for every selected category and inclusive date | arXiv PDF |
+| bioRxiv | Exhaustive official cursor pagination for the inclusive date range with DOI-version reconciliation | bioRxiv paper PDF |
 
-Conference caches are accepted only when payload/source/cache-key,
-channel/schema/effective year, requested/effective-year receipts, catalog
-counts, unique identities, row venues, and every channel-declared required
-field match. Catalog exhaustion and a real abstract for every record remain
-mandatory. ACM-family completion additionally requires structured catalog
-evidence whose channel, year, observed count, and source candidate count bind
-the exact cached corpus; current-year DBLP-only pools remain incomplete. arXiv
-and bioRxiv shards bind their source,
-date/category, identifiers and full abstracts, and distinguish immutable
-closed days from provisional current-day shards. Full-text caches are
-channel-qualified, hashed and acquisition-contract-versioned under
-`fulltext/<channel>/<identity-hash>/`. Papers without a registered owning
-channel are rejected before full-text work begins. A selected schema-2 cache
-is upgraded only after local path, PDF, body, and paper-identity validation.
+## Acceptance rules
 
-Apply these gates only when the owning channel is selected or during an
-explicit global maintenance command. A missing field from an older receipt is
-enough to reject reuse but is not evidence that the papers are bad. Leave that
-cache in place during normal acquisition; publish a replacement only after a
-fresh crawl succeeds. Explicit migration moves rejected artifacts to external
-state quarantine with the validator audit and never deletes them.
+- Require a unique identity, title, authors, venue/source, year, complete abstract, paper or PDF URL, owning channel, and channel-declared fields for every record. Preserve `published` only when an official source provides a real date; never synthesize `YYYY-01-01`.
+- Preserve every official conference track in `track`, `metadata.track`, and `metadata.track_source`. Do not filter tracks during acquisition; apply topical or main-track preferences only after the complete catalog is available.
+- For NeurIPS, ICLR, and ICML, additionally require `presentation_type` to be exactly `oral`, `spotlight`, or `poster`, with matching metadata and official provenance. Presentation type never replaces track.
+- Require structured exhaustion evidence from the owning source. Do not infer completeness from a caller-supplied count, a percentage threshold, a title-only pool, or missing DBLP results.
+- Bind every conference receipt and cache to the requested year and the effective year actually acquired. Try ordinary candidate years through the same production route, and fall back to an older edition only after the requested edition is authoritatively empty. Treat network failures, cooldowns, challenges, and parser failures as unresolved rather than empty.
+- Accept DBLP or other indexes only as exact-identity enrichment when the channel's official source already defines the corpus. Never use them to invent membership in a current conference edition.
+- Validate full text in two layers: shared minimum-length/title/author checks establish only a baseline, with TASTE's additional paper-body signal required for HTML/XML but not for a channel-validated PDF; then the owning channel must accept its channel-namespaced official candidate kind plus official host/path and any required stable locator, or one of that channel's explicitly declared fallback routes with structured DOI, OpenReview ID, metadata-locator, or exact-title-and-author evidence. Adding an official kind or fallback to one channel must not enable it for another.
+- Bind arXiv full text and cache reuse to the exact versioned arXiv ID. Bind bioRxiv full text and cache reuse to the exact DOI-version pair. Conference caches remain namespaced by their owning channel and reject conflicting stable identifiers.
+- Upgrade a selected legacy conference full-text cache only when its accepted URL exactly matches a locally reconstructed candidate from the current owning channel and the local text/PDF passes the current body and identity contracts. Never scan or bulk-migrate caches, infer a legacy fallback route, or use another channel's candidate classification.
+- Publish and reuse metadata or full text only after the owning validator passes. Reject papers without a registered owning channel before full-text acquisition. PDF is the preferred full-text route, not a guarantee that every selected paper is publicly obtainable; report unresolved and unavailable items as gaps.
 
-Source concurrency is channel-owned. Independent channels may run together;
-OpenReview shares one process-safe slot by default with a hard ceiling of three,
-ACM-family metadata is challenge-aware and serial at the service gate, and
-arXiv uses one spaced slot. `Retry-After`, cross-process cooldowns, bounded
-optional fallbacks, and resumable production staging/checkpoints apply to
-requests themselves. These checkpoints are runtime state, never an alternate
-availability-only or sampled acquisition path.
+Inspect each selected source receipt for `status: complete`, complete abstract/required-field coverage, catalog or pagination exhaustion, requested/effective-year binding where applicable, and the absence of unresolved transient failures. Do not shortlist from an incomplete source.

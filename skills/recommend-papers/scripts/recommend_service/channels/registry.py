@@ -1,22 +1,11 @@
 from __future__ import annotations
 
 import importlib
-import re
 from typing import Any
 
-CONFERENCE_IDS = (
-    "neurips", "iclr", "icml", "kdd", "sigir", "cikm", "aaai",
-    "iccv", "www", "cvpr", "acl", "ijcai", "eccv", "emnlp",
-)
-ALIASES = {
-    "nips": "neurips",
-    "sigkdd": "kdd",
-    "thewebconference": "www",
-    "thewebconf": "www",
-    "webconference": "www",
-    "webconf": "www",
-}
-ALL_IDS = (*CONFERENCE_IDS, "arxiv", "biorxiv")
+from .base import Channel
+from .identifiers import ALIASES, ALL_IDS, CONFERENCE_IDS, canonical
+
 DISPLAY_NAMES = {
     "neurips": "NeurIPS",
     "iclr": "ICLR",
@@ -40,17 +29,15 @@ DISPLAY_ALIASES = {
 }
 
 
-def canonical(value: Any) -> str:
-    token = re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
-    return ALIASES.get(token, token)
-
-
 def get_channel(channel_id: str):
     channel_id = canonical(channel_id)
     if channel_id not in ALL_IDS:
         raise KeyError(f"Unsupported channel: {channel_id}")
     module = importlib.import_module(f"{__package__}.{channel_id}")
-    return getattr(module, "CHANNEL", module)
+    channel = getattr(module, "CHANNEL", None)
+    if not isinstance(channel, Channel) or channel.id != channel_id:
+        raise TypeError(f"Channel {channel_id} does not expose one complete Channel contract")
+    return channel
 
 
 def catalog_entries() -> list[dict[str, Any]]:
@@ -90,15 +77,16 @@ def channel_for_paper(paper: dict[str, Any]):
         for channel_id in CONFERENCE_IDS:
             if token.startswith(channel_id):
                 return get_channel(channel_id)
-    blob = " ".join(str(v or "").lower() for v in (
-        paper.get("url"), paper.get("pdf_url"), metadata.get("url"), metadata.get("pdf_url")))
-    markers = (
-        ("arxiv.org", "arxiv"), ("biorxiv.org", "biorxiv"),
-        ("aclanthology.org", "acl"), ("openaccess.thecvf.com", "cvpr"),
-        ("ijcai.org", "ijcai"), ("ecva.net", "eccv"), ("aaai.org", "aaai"),
-        ("neurips.cc", "neurips"),
-    )
-    for marker, channel_id in markers:
-        if marker in blob:
-            return get_channel(channel_id)
+    matches = []
+    for channel_id in ALL_IDS:
+        channel = get_channel(channel_id)
+        if channel.owns_paper(paper):
+            matches.append(channel)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise KeyError(
+            "Paper matches multiple acquisition channels: "
+            + ", ".join(channel.id for channel in matches)
+        )
     raise KeyError("Paper does not identify a supported acquisition channel")

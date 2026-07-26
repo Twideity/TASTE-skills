@@ -22,10 +22,10 @@ In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the instal
 
 ### 2. Configure OpenReview
 
-The installer creates an external application-data file and prints its exact path. On macOS, open:
+The installer creates a Git-ignored local configuration file in the installed skill and prints its exact path. With this repository linked as the installed skill, open:
 
 ```text
-$HOME/Library/Application Support/TASTE/recommend-papers/read.env
+skills/recommend-papers/read.env
 ```
 
 ```dotenv
@@ -99,14 +99,6 @@ Continue only when the output includes:
 }
 ```
 
-Inspect the reusable metadata cache:
-
-```bash
-"$PYTHON" "$SERVICE" cache-status
-```
-
-In PowerShell, use `& $python $service cache-status`.
-
 ## Default behavior
 
 Defaults are fallbacks rather than minimums. Each turn may independently customize research mode, sources, dates, categories, shortlist/recommendation counts, cache policy, reading backend, scoring priorities, output language, and stopping stage. Follow-up directions can create child runs that link prior evidence without copying or mutating it.
@@ -117,7 +109,7 @@ Defaults are fallbacks rather than minimums. Each turn may independently customi
 - Built-in conference coverage also includes SIGKDD/KDD, SIGIR, CIKM, AAAI, ICCV, WWW, CVPR, ACL, IJCAI, ECCV, and EMNLP. Conference metadata uses the corresponding registered production channel and is cached only after the complete title-and-abstract corpus is verified. A transient error leaves the requested year unresolved rather than selecting an older edition; acquisition resumes from saved progress.
 - arXiv: the trailing six calendar months, inclusive, across `cs.AI`, `cs.LG`, `stat.ML`, `cs.CL`, `cs.CV`, `cs.IR`, `cs.RO`, `eess.SY`, `cs.MA`, and `cs.NE` unless the user explicitly supplies categories.
 - Topic-adaptive sources: one to three additional sources selected by Codex.
-- Full-text download workers: 8 globally. Different APIs and official hosts run concurrently; every channel has its own concurrency slots, request interval, and cooldown. Same-channel capacity is source-specific and can be overridden with `RECOMMEND_PAPERS_HTTP_CONCURRENCY`. DBLP defaults to one slot and rotates among its three official mirrors on network/5xx failures; a long `Retry-After` is deferred instead of freezing the run. OpenReview defaults to one shared slot and cannot exceed three; official-client login/API/attachment and direct PDF/HTML requests share this gate. A worker cannot wait indefinitely for a cooldown or occupied cross-process slot. Papers deferred by 429/403/challenge are labeled temporary, then retried once through a single recovery worker after the shared cooldown instead of being reported as having no PDF. ECCV archive and virtual-page routes derive the official main PDF while excluding supplements, posters, and slides.
+- Full-text download workers: 8 globally. Each channel has its own PDF concurrency slot, while request intervals, cross-process gates, and cooldowns are keyed by the actual API or host. The owning channel declares which official and same-paper fallback routes may run; enabling a route for one channel does not enable it for another. DBLP defaults to one slot and rotates among its three official mirrors on network/5xx failures; a long `Retry-After` is deferred instead of freezing the run. OpenReview defaults to one shared slot and cannot exceed three; official-client login/API/attachment and direct PDF/HTML requests share this gate. A worker cannot wait indefinitely for a cooldown or occupied cross-process slot. Papers deferred by 429/403/challenge are labeled temporary, then retried once through a single recovery worker after the shared cooldown instead of being reported as having no PDF. ECCV archive and virtual-page routes derive the official main PDF while excluding supplements, posters, and slides.
 - Reading defaults to one fresh external Claude CLI process per paper through a continuously refilled pool capped at 16 simultaneous processes. If Claude is unavailable or explicitly disabled, exactly three Codex subagents directly read three balanced paper batches without per-paper artifacts.
 
 Users may override the shortlist count, final recommendation count, explicit sources, categories, date range, and ranking priorities in the request.
@@ -139,19 +131,18 @@ Chinese instructions such as `本次对话不要使用 Claude 精读，全部改
 
 ## Workflow
 
-1. `doctor` verifies the Python version, dependencies, private paths, OpenReview mode, and backend health.
-2. When explicitly needed for legacy-layout maintenance, `migrate-metadata-cache` moves unaccepted artifacts to recoverable external quarantine; ordinary research skips this global command.
-3. `init-run` creates one persistent run; follow-ups may pass a parent run, research mode, and new question.
-4. Codex interprets the research request, resolves dates and channels, and writes `plan.json`.
-5. `metadata` exhaustively acquires or reuses metadata and writes one receipt per source plus `metadata.json`.
-6. Codex scores every paper using title and abstract only. `shortlist` validates complete score coverage and selects the top 100 by default.
-7. `fulltext` downloads and validates every shortlisted paper it can acquire, preserving identity across fallbacks and caching successful artifacts.
-8. Default mode runs `prepare-reads`, then `claude-reads`; up to 16 external Claude processes run at once and each completion immediately starts the next paper. Each paper writes a Chinese `read.md` and bound receipt.
-9. `validate-reads` validates those Claude artifacts and permits one parallel fresh-Claude repair pass for failures.
-10. If Claude is unavailable or forbidden, `prepare-fast-read-batches` creates exactly three balanced manifests and Codex sends exactly three direct batch-reading subagents; this skips the preceding per-paper artifact path.
-11. Codex produces a full-text evidence card and new two-dimensional score for every acquired paper.
-12. `finalize` validates complete evidence coverage and arithmetic, reranks all deeply read papers, and selects the top 20 by default.
-13. Codex writes the cross-paper synthesis. `complete` verifies the final artifacts and marks the run complete.
+1. `doctor` reports Python/dependency readiness plus OpenReview and Claude access modes without writing runtime artifacts.
+2. `init-run` creates one persistent run; follow-ups may pass a parent run, research mode, and new question.
+3. Codex interprets the research request, resolves dates and channels, and writes `plan.json`.
+4. `metadata` exhaustively acquires or reuses metadata and writes one receipt per source plus `metadata.json`.
+5. Codex scores every paper using title and abstract only. `shortlist` validates complete score coverage and selects the top 100 by default.
+6. `fulltext` tries each shortlisted paper's channel-owned official and fallback routes, validates shared body/title/author signals plus channel-specific provenance and identifiers, and caches only accepted artifacts under that channel. Public PDF availability is not guaranteed; remaining gaps are reported.
+7. Default mode runs `prepare-reads`, then `claude-reads`; up to 16 read-only external Claude processes run at once and each completion immediately starts the next paper. The backend writes each returned Chinese `read.md` and bound receipt to the fixed run paths.
+8. `validate-reads` validates those Claude artifacts and permits one parallel fresh-Claude repair pass for failures.
+9. If Claude is unavailable or forbidden, `prepare-fast-read-batches` creates exactly three balanced manifests and Codex sends exactly three direct batch-reading subagents; this skips the preceding per-paper artifact path.
+10. Codex produces a full-text evidence card and new two-dimensional score for every acquired paper.
+11. `finalize` validates complete evidence coverage and arithmetic, reranks all deeply read papers, and selects the top 20 by default.
+12. Codex writes the cross-paper synthesis. `complete` verifies the final artifacts and marks the run complete.
 
 The stages are composable: metadata-only, shortlist, full-text, reading, and recommendation endpoints are supported. The backend blocks only the requirements of the selected endpoint and prevents stale or mismatched evidence reuse.
 
@@ -167,10 +158,7 @@ ${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
 └── state/
     ├── arxiv-staging/
     ├── biorxiv-staging/
-    ├── http/
-    ├── metadata-cache-migrations/
-    ├── metadata-cache-quarantine/
-    └── metadata-cache-migration.json
+    └── http/
 ```
 
 Reusable article data follows `XDG_CACHE_HOME`:
@@ -194,8 +182,6 @@ Override the application roots with absolute paths:
 export RECOMMEND_PAPERS_STATE_DIR='/absolute/path/to/state'
 export RECOMMEND_PAPERS_CACHE_DIR='/absolute/path/to/cache'
 ```
-
-`RECOMMEND_PAPERS_DATA_DIR` remains a backward-compatible alias for the state root.
 
 Cache policy can be `reuse`, `refresh`, or `only`. Current-day arXiv and bioRxiv shards are always provisional and refetched. Failed paginated ranges retain external staging checkpoints; successful ranges delete them after publishing daily shards.
 
@@ -254,10 +240,10 @@ python install.py
 
 ### 2. 配置OpenReview账户
 
-安装器会在外部应用数据目录生成凭据文件并输出其准确路径。在macOS上请打开：
+安装器会在已安装skill中生成一个被Git忽略的本地凭据文件，并输出其准确路径。本仓库以链接方式安装时，请打开：
 
 ```text
-$HOME/Library/Application Support/TASTE/recommend-papers/read.env
+skills/recommend-papers/read.env
 ```
 
 ```dotenv
@@ -281,7 +267,7 @@ $recommend-papers 调研能够提升具身智能体长期任务规划能力的�
 $recommend-papers 调研最近两年的多模态RAG论文，深读前50篇，最终推荐15篇，重点比较评测设计。
 ```
 
-用户不必指定时间和渠道。两者都没有指定时，skill会应用强制默认范围，并让Codex选择额外的高价值渠道。
+用户不必指定时间和渠道。综合调研在两者都未指定时使用文档默认范围；聚焦问题或追问可以选择更小且有依据的范围，并复用已有证据。
 
 ### 4. 启用Claude精读（可选）
 
@@ -331,14 +317,6 @@ $python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\pytho
 }
 ```
 
-检查元数据缓存：
-
-```bash
-"$PYTHON" "$SERVICE" cache-status
-```
-
-PowerShell中使用`& $python $service cache-status`。
-
 ## 默认设置
 
 默认值只是未指定设置的兜底值，不是最低要求。每一轮都可分别调整研究模式、渠道、日期、分类、初筛/推荐数量、缓存策略、阅读后端、评分重点、输出语言和停止阶段。后续方向可以创建链接上一轮证据的子任务，不复制或修改上一轮产物。
@@ -349,7 +327,7 @@ PowerShell中使用`& $python $service cache-status`。
 - 内置会议还包括 SIGKDD/KDD、SIGIR、CIKM、AAAI、ICCV、WWW、CVPR、ACL、IJCAI、ECCV、EMNLP；分别使用对应注册渠道的正式全量路径，只有完整标题与摘要全集通过验证后才会写入年度缓存。临时限流或网络故障时，该年份保持“暂未解析”，不会被误判为不存在并回退旧年份；正式抓取可从已保存进度继续。
 - arXiv 为最近六个日历月，默认分类包括 `cs.AI`、`cs.LG`、`stat.ML`、`cs.CL`、`cs.CV`、`cs.IR`、`cs.RO`、`eess.SY`、`cs.MA`、`cs.NE`。
 - Codex根据主题增加1–3个渠道。
-- 全文下载默认全局8个worker；不同API和官方主机可同时运行，各渠道独立限制并发、请求间隔和冷却。同渠道容量按来源配置，也可通过 `RECOMMEND_PAPERS_HTTP_CONCURRENCY` 覆盖。DBLP默认1个槽位，网络错误或5xx时会在三个官方镜像间切换；过长的 `Retry-After` 会延期而不是卡住整次运行。OpenReview默认只使用1个共享槽位，且无论如何不超过3；官方client登录/API/附件与PDF/HTML直链共用同一门控和冷却。单个worker不会无限等待冷却或被占用的跨进程槽位。因429、403或challenge延期的论文会标记为暂时失败，并在冷却后由1个恢复worker自动重试一次，不会被表述为“没有PDF”。ECCV归档页和virtual页可定位官方主PDF，并排除supplement、poster与slides。
+- 全文下载默认全局8个worker；每个渠道有自己的PDF并发槽，请求间隔、跨进程门控和冷却则按实际API或主机管理。每个渠道分别声明可用的官方路线与同篇回退路线，给一个渠道新增路线不会自动影响其他渠道。DBLP默认1个槽位，网络错误或5xx时会在三个官方镜像间切换；过长的 `Retry-After` 会延期而不是卡住整次运行。OpenReview默认只使用1个共享槽位，且无论如何不超过3；官方client登录/API/附件与PDF/HTML直链共用同一门控和冷却。单个worker不会无限等待冷却或被占用的跨进程槽位。因429、403或challenge延期的论文会标记为暂时失败，并在冷却后由1个恢复worker自动重试一次，不会被表述为“没有PDF”。ECCV归档页和virtual页可定位官方主PDF，并排除supplement、poster与slides。
 - 默认每篇全文使用一个全新的外部Claude CLI进程，但同时最多运行16个；任一进程完成后立即补入下一篇。Claude不可用或用户明确禁用时，恰好启动三个Codex subagent，直接阅读平均分配的三批论文，不生成逐篇产物。
 
 用户可在请求中覆盖初筛数量、最终推荐数量、渠道、分类、日期和排名侧重点。
@@ -371,19 +349,18 @@ PowerShell中使用`& $python $service cache-status`。
 
 ## 完整工作流程
 
-1. `doctor` 检查Python版本、依赖、外部存储路径、OpenReview访问模式和后端健康状态。
-2. 仅在明确需要维护旧缓存布局时运行 `migrate-metadata-cache`；未通过新契约的产物会移到仓库外的可恢复隔离区，普通研究不会执行这一全局命令。
-3. `init-run` 在XDG state目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
-4. Codex理解研究要求，确定日期、主题、渠道和会议年份，并写入`plan.json`。
-5. `metadata` 通过每个渠道唯一的正式路径全量抓取或复用元数据，生成逐来源回执和 `metadata.json`。
-6. Codex仅根据标题和摘要为所有论文评分；`shortlist` 验证评分覆盖率并默认选择前100篇。
-7. `fulltext` 获取并验证候选全文，保证fallback过程中的论文身份一致，并缓存成功产物。
-8. 默认执行 `prepare-reads` 和 `claude-reads`；后者使用最多16个并发槽位流水执行，每完成一篇就启动下一篇，逐篇写中文 `read.md` 和哈希绑定回执。
-9. `validate-reads` 验证Claude产物，并允许对失败论文进行一次全新Claude并行修复。
-10. Claude不可用或被明确禁用时，改执行 `prepare-fast-read-batches`，生成恰好三份均衡清单，再由Codex启动恰好三个subagent直接批量阅读；此分支跳过逐篇产物流程。
-11. Codex为每篇全文可用论文生成证据卡，并根据全文重新进行两维评分。
-12. `finalize` 验证证据覆盖率和分数算术，重新排名所有深读论文，默认选择前20篇。
-13. Codex撰写跨论文综合报告；`complete` 验证最终产物并把任务标记为完成。
+1. `doctor` 只读报告Python/依赖就绪状态以及OpenReview和Claude访问模式，不写运行产物。
+2. `init-run` 在XDG state目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
+3. Codex理解研究要求，确定日期、主题、渠道和会议年份，并写入`plan.json`。
+4. `metadata` 通过每个渠道唯一的正式路径全量抓取或复用元数据，生成逐来源回执和 `metadata.json`。
+5. Codex仅根据标题和摘要为所有论文评分；`shortlist` 验证评分覆盖率并默认选择前100篇。
+6. `fulltext` 只运行论文所属渠道声明的官方与同篇回退路线，同时验证通用正文/标题/作者信号和渠道专属来源、标识符、版本证据；只在所属渠道下缓存通过验证的产物。公开PDF不保证每篇都存在，剩余缺口必须报告。
+7. 默认执行 `prepare-reads` 和 `claude-reads`；后者使用最多16个只读外部 Claude 进程流水执行，每完成一篇就启动下一篇，后端把返回的中文 `read.md` 和哈希绑定回执写入固定运行路径。
+8. `validate-reads` 验证Claude产物，并允许对失败论文进行一次全新Claude并行修复。
+9. Claude不可用或被明确禁用时，改执行 `prepare-fast-read-batches`，生成恰好三份均衡清单，再由Codex启动恰好三个subagent直接批量阅读；此分支跳过逐篇产物流程。
+10. Codex为每篇全文可用论文生成证据卡，并根据全文重新进行两维评分。
+11. `finalize` 验证证据覆盖率和分数算术，重新排名所有深读论文，默认选择前20篇。
+12. Codex撰写跨论文综合报告；`complete` 验证最终产物并把任务标记为完成。
 
 元数据、初筛、全文、阅读和推荐都可以作为有意的结束阶段；后端只校验当前所选终点的必要条件，同时阻止过期或错配证据被复用。
 
@@ -399,10 +376,7 @@ ${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
 └── state/
     ├── arxiv-staging/
     ├── biorxiv-staging/
-    ├── http/
-    ├── metadata-cache-migrations/
-    ├── metadata-cache-quarantine/
-    └── metadata-cache-migration.json
+    └── http/
 ```
 
 可复用论文数据使用 `XDG_CACHE_HOME`：
@@ -426,8 +400,6 @@ ${XDG_CACHE_HOME:-~/.cache}/taste/recommend-papers/
 export RECOMMEND_PAPERS_STATE_DIR='/absolute/path/to/state'
 export RECOMMEND_PAPERS_CACHE_DIR='/absolute/path/to/cache'
 ```
-
-`RECOMMEND_PAPERS_DATA_DIR` 只作为state root的向后兼容别名保留。
 
 缓存策略支持 `reuse`、`refresh` 和 `only`。当天arXiv和bioRxiv日分片永远是临时状态并在后续任务中重抓。失败的分页范围保留外部断点；成功发布日分片后删除断点。
 

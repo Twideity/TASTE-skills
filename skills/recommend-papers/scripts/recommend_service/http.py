@@ -38,6 +38,7 @@ MIN_INTERVALS = {
     "openaire": 1.1,
     "hal": 0.5,
     "chatpaper": 10.1,
+    "host-kdd.org": 20.1,
     "generic": 0.25,
 }
 DEFAULT_CONCURRENCY = {
@@ -67,6 +68,7 @@ DEFAULT_CONCURRENCY = {
     "host-ojs.aaai.org": 3,
     "host-www.ijcai.org": 4,
     "host-eccv.ecva.net": 4,
+    "host-kdd.org": 1,
     "generic": 2,
 }
 _locks_guard = threading.Lock()

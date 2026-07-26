@@ -3,12 +3,18 @@ import re
 from typing import Any
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
-from .base import CONFERENCE_METADATA_FIELDS, Channel
-from .conference_common import complete_abstract_catalog
-from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, checkpointed_details, clean, finish, looks_like_title, response, worker_count
-from .shared import explicit_pdf
+from .base import CONFERENCE_METADATA_FIELDS
+from .fulltext_common import identity_validator
+from .registration import conference_channel
+from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, checkpointed_details, clean, finish, looks_like_title, response, set_track, worker_count
+from .shared import explicit_pdf, metadata_authors
 from ..http import receipt
 ID="aaai"; SOURCE="AAAI Proceedings"
+FULLTEXT_IDENTIFIERS=("doi",); FULLTEXT_HOSTS=("ojs.aaai.org",)
+FULLTEXT_OFFICIAL_KINDS=("aaai_ojs_pdf",)
+REQUIRED_METADATA_FIELDS=(*CONFERENCE_METADATA_FIELDS,)
+FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openalex_doi","unpaywall_doi","semantic_scholar_title","hal_title","arxiv_title")
+FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 
 def _key(v): return re.sub(r"[^a-z0-9]+"," ",clean(v).lower()).strip()
 def _issues(year):
@@ -16,11 +22,14 @@ def _issues(year):
     while next_url and next_url not in seen_pages:
         if len(seen_pages)>=200: raise RuntimeError("AAAI OJS archive pagination exceeded 200 pages")
         seen_pages.add(next_url); r=response(next_url); receipts.append(receipt(r)); s=BeautifulSoup(r.text,"html.parser"); found=0
-        candidates=s.select("a.title[href], .obj_issue_summary a[href], a[href*='/issue/view/']"); issue_candidates+=len(candidates)
-        for a in candidates:
-            label=clean(a.get_text(" ",strip=True)); context=clean(a.parent.get_text(" ",strip=True) if a.parent else label)
-            if str(year) not in f"{label} {context}": continue
-            pair=(label or str(year),urljoin(r.url,str(a.get("href"))))
+        candidates=s.select(".obj_issue_summary"); issue_candidates+=len(candidates)
+        for summary in candidates:
+            a=summary.select_one("a.title[href]")
+            if not a: continue
+            label=clean(a.get_text(" ",strip=True)); context=clean(summary.get_text(" ",strip=True))
+            short_year=f"{year % 100:02d}"
+            if str(year) not in context and not re.search(rf"\b(?:AAAI|IAAI|EAAI)-{short_year}\b",f"{label} {context}",re.I): continue
+            pair=(label,urljoin(r.url,str(a.get("href"))))
             if pair not in links: links.append(pair); found+=1
         if links and not found: break
         next_link=s.select_one("a.next[href]"); next_url=urljoin(r.url,str(next_link.get("href"))) if next_link else ""
@@ -28,9 +37,15 @@ def _issues(year):
 def _detail(row):
     r=response(row["url"],timeout=45); s=BeautifulSoup(r.text,"html.parser")
     node=s.select_one(".item.abstract .value, section.item.abstract, #abstract"); row["abstract"]=clean(node.get_text(" ",strip=True) if node else "")
+    authors=metadata_authors(s)
+    if authors: row["authors"]=authors
     pdf=s.select_one('meta[name="citation_pdf_url"]'); row["pdf_url"]=urljoin(r.url,clean(pdf.get("content"))) if pdf else row.get("pdf_url","")
     doi=s.select_one('meta[name="citation_doi"]')
     if doi: row.setdefault("identifiers",{})["doi"]=clean(doi.get("content"))
+    date_node=s.select_one('meta[name="citation_date"], meta[name="DC.Date.created"]')
+    date_match=re.search(r"(\d{4})[-/](\d{2})[-/](\d{2})",clean(date_node.get("content")) if date_node else "")
+    if date_match and int(date_match.group(1))==int(row.get("year") or 0):
+        row["published"]="-".join(date_match.groups())
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 def fetch_metadata(spec):
     year=int(spec["years"][0]); issues,requests,issue_candidates=_issues(year)
@@ -44,9 +59,26 @@ def fetch_metadata(spec):
         for article in articles:
             a=article.select_one("h3.title a[href], .title a[href]"); title=clean(a.get_text(" ",strip=True) if a else ""); detail=urljoin(url,str(a.get("href"))) if a else ""
             if not looks_like_title(title) or _key(title) in seen: continue
-            seen.add(_key(title)); authors=article.select_one(".authors")
-            rows.append({"title":title,"abstract":"","authors":[clean(authors.get_text(" ",strip=True))] if authors else [],"published":f"{year}-01-01","year":year,"url":detail,"pdf_url":"","venue":"AAAI","categories":[],"identifiers":{},"metadata":{"aaai_issue":label,"official_issue_url":url}})
-    checkpointed_details(spec,rows,adapter="aaai_ojs",enrich=_detail,workers=worker_count(spec,8))
-    return finish(spec,rows,adapter="aaai_ojs",requests=requests,proof="official_aaai_ojs_issues_exhausted_and_all_details_enriched",discovered_count=discovered_count)
+            section=article.find_parent("div",class_="section")
+            heading=section.select_one("h2") if section else None
+            track=clean(heading.get_text(" ",strip=True) if heading else "")
+            if not track:
+                raise IncompleteCatalogError(f"AAAI {year} article has no official section track: {detail}")
+            seen.add(_key(title)); authors_node=article.select_one(".authors"); authors=[clean(value) for value in re.split(r"\s*,\s*",authors_node.get_text(" ",strip=True) if authors_node else "") if clean(value)]
+            row={"title":title,"abstract":"","authors":authors,"published":"","year":year,"url":detail,"pdf_url":"","venue":"AAAI","categories":[track],"identifiers":{},"metadata":{"aaai_issue":label,"official_issue_url":url}}
+            set_track(row,track,source="aaai_ojs_article_section")
+            rows.append(row)
+    checkpointed_details(spec,rows,adapter="aaai_ojs_v2",enrich=_detail,workers=worker_count(spec,8))
+    return finish(spec,rows,adapter="aaai_ojs_v2",requests=requests,proof="official_aaai_ojs_issues_exhausted_and_all_details_enriched",discovered_count=discovered_count)
 def pdf_candidates(paper:dict[str,Any]): return explicit_pdf(paper,"aaai_ojs_pdf",SOURCE)
-CHANNEL=Channel(ID,"conference",fetch_metadata,3,8,3,SOURCE,complete_abstract_catalog,pdf_candidates,CONFERENCE_METADATA_FIELDS)
+CHANNEL=conference_channel(
+    channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
+    metadata_schema=4,metadata_workers=8,pdf_workers=3,
+    required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
+    fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
+    official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
+    fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
+    primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
+    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    owner_hosts=("ojs.aaai.org","aaai.org"),
+)

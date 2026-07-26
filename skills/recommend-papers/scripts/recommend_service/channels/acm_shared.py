@@ -17,14 +17,14 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urljoin
 
 from bs4 import BeautifulSoup
 import fitz
 from filelock import FileLock
 
-from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, finish, worker_count
+from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, finish, set_track, worker_count
 from .shared import metadata_authors, metadata_pdf
 from ..http import bounded_request_policy, cooldown_remaining, get, post, receipt
 from ..storage import DATA_ROOT, METADATA_CACHE_ROOT, read_json, write_json
@@ -44,6 +44,37 @@ def clean(value: Any) -> str:
 
 def title_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", clean(value).lower())
+
+
+def _author_family_tokens(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        for key in ("display_name", "name", "fullName", "creatorName"):
+            if clean(value.get(key)):
+                return _author_family_tokens(value.get(key))
+        author = value.get("author")
+        return _author_family_tokens(author) if author else set()
+    if isinstance(value, list):
+        return set().union(*(_author_family_tokens(item) for item in value)) if value else set()
+    tokens = re.findall(r"[a-z][a-z'-]+", clean(value).lower())
+    return {tokens[-1]} if tokens else set()
+
+
+def _same_paper_candidate(
+    row: dict[str, Any],
+    *,
+    title: Any,
+    authors: Any = None,
+    doi: Any = "",
+) -> bool:
+    if title_key(title) != title_key(row.get("title")):
+        return False
+    expected_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+    candidate_doi = clean(doi).lower().removeprefix("https://doi.org/")
+    if expected_doi and candidate_doi:
+        return expected_doi == candidate_doi
+    expected_authors = _author_family_tokens(row.get("authors"))
+    candidate_authors = _author_family_tokens(authors)
+    return bool(expected_authors and candidate_authors and expected_authors & candidate_authors)
 
 
 def _openalex_params(params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -261,13 +292,18 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
         try:
             response = get(
                 "https://api.openalex.org/works",
-                params=_openalex_params({"search": clean(row.get("title")), "per-page": 5}),
+                params=_openalex_params({"search": clean(row.get("title")), "per-page": 5, "select": "display_name,doi,abstract_inverted_index,best_oa_location,authorships"}),
                 timeout=45,
             )
             attempts.append({"source": "openalex_title_for_acm", **receipt(response)})
             if response.ok:
                 for work in (response.json().get("results") or []):
-                    if title_key(work.get("display_name")) == title_key(row.get("title")):
+                    if _same_paper_candidate(
+                        row,
+                        title=work.get("display_name"),
+                        authors=work.get("authorships"),
+                        doi=work.get("doi"),
+                    ):
                         row["abstract"] = _openalex_abstract(work.get("abstract_inverted_index"))
                         best = work.get("best_oa_location") if isinstance(work.get("best_oa_location"), dict) else {}
                         row["pdf_url"] = clean(row.get("pdf_url")) or clean(best.get("pdf_url"))
@@ -296,14 +332,20 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
         try:
             response = get(
                 "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={"query": clean(row.get("title")), "limit": 5, "fields": "title,abstract,openAccessPdf,externalIds"},
+                params={"query": clean(row.get("title")), "limit": 5, "fields": "title,abstract,authors,openAccessPdf,externalIds"},
                 headers=_semantic_scholar_headers(),
                 timeout=45,
             )
             attempts.append({"source": "semantic_scholar_title_for_acm", **receipt(response)})
             if response.ok:
                 for item in response.json().get("data") or []:
-                    if title_key(item.get("title")) == title_key(row.get("title")):
+                    external = item.get("externalIds") if isinstance(item.get("externalIds"), dict) else {}
+                    if _same_paper_candidate(
+                        row,
+                        title=item.get("title"),
+                        authors=item.get("authors"),
+                        doi=external.get("DOI"),
+                    ):
                         row["abstract"] = clean(item.get("abstract"))
                         oa = item.get("openAccessPdf") if isinstance(item.get("openAccessPdf"), dict) else {}
                         row["pdf_url"] = clean(row.get("pdf_url")) or clean(oa.get("url"))
@@ -319,24 +361,19 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
             )
             attempts.append({"source": "openreview_exact_title_for_acm", **receipt(response)})
             if response.ok:
-                expected_authors = {title_key(value) for value in row.get("authors") or [] if title_key(value)}
-                expected_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
                 for note in response.json().get("notes") or []:
                     content = note.get("content") if isinstance(note, dict) and isinstance(note.get("content"), dict) else {}
                     value = lambda item: item.get("value") if isinstance(item, dict) and "value" in item else item
-                    if title_key(value(content.get("title"))) != title_key(row.get("title")):
-                        continue
                     abstract = clean(value(content.get("abstract")))
                     candidate_doi = clean(value(content.get("doi"))).lower()
-                    candidate_authors = {
-                        title_key(author)
-                        for author in (value(content.get("authors")) or [])
-                        if title_key(author)
-                    }
                     if (
                         not abstract_is_real(abstract)
-                        or expected_doi and candidate_doi and expected_doi != candidate_doi
-                        or expected_authors and candidate_authors and expected_authors.isdisjoint(candidate_authors)
+                        or not _same_paper_candidate(
+                            row,
+                            title=value(content.get("title")),
+                            authors=value(content.get("authors")),
+                            doi=candidate_doi,
+                        )
                     ):
                         continue
                     row["abstract"] = abstract
@@ -348,14 +385,22 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
             attempts.append({"source": "openreview_exact_title_for_acm", "error": str(exc)[:300]})
     if not abstract_is_real(row.get("abstract")):
         try:
-            response = get("https://api.archives-ouvertes.fr/search/", params={"q": f'title_t:\"{clean(row.get("title"))}\"', "fl": "title_s,abstract_s,doiId_s,fileMain_s,uri_s", "rows": 5, "wt": "json"}, timeout=45)
+            response = get("https://api.archives-ouvertes.fr/search/", params={"q": f'title_t:\"{clean(row.get("title"))}\"', "fl": "title_s,abstract_s,doiId_s,authFullName_s,fileMain_s,uri_s", "rows": 5, "wt": "json"}, timeout=45)
             attempts.append({"source": "hal_title_for_acm", **receipt(response)})
             if response.ok:
                 for item in ((response.json().get("response") or {}).get("docs") or []):
                     candidate_title = item.get("title_s")
                     if isinstance(candidate_title, list):
                         candidate_title = candidate_title[0] if candidate_title else ""
-                    if title_key(candidate_title) != title_key(row.get("title")):
+                    candidate_doi = item.get("doiId_s")
+                    if isinstance(candidate_doi, list):
+                        candidate_doi = candidate_doi[0] if candidate_doi else ""
+                    if not _same_paper_candidate(
+                        row,
+                        title=candidate_title,
+                        authors=item.get("authFullName_s"),
+                        doi=candidate_doi,
+                    ):
                         continue
                     abstract = item.get("abstract_s")
                     if isinstance(abstract, list):
@@ -389,7 +434,17 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
                 root = ET.fromstring(response.content)
                 for entry in root.findall("a:entry", ns):
                     candidate_title = clean(entry.findtext("a:title", default="", namespaces=ns))
-                    if title_key(candidate_title) != title_key(row.get("title")):
+                    candidate_authors = [
+                        author.findtext("a:name", default="", namespaces=ns)
+                        for author in entry.findall("a:author", ns)
+                    ]
+                    candidate_doi = clean(entry.findtext("{http://arxiv.org/schemas/atom}doi", default=""))
+                    if not _same_paper_candidate(
+                        row,
+                        title=candidate_title,
+                        authors=candidate_authors,
+                        doi=candidate_doi,
+                    ):
                         continue
                     row["abstract"] = clean(entry.findtext("a:summary", default="", namespaces=ns))
                     arxiv_url = clean(entry.findtext("a:id", default="", namespaces=ns))
@@ -433,7 +488,17 @@ def _batch_local_arxiv_enrich(rows: list[dict[str, Any]]) -> list[dict[str, Any]
             key = title_key(paper.get("title"))
             row = wanted.get(key)
             abstract = clean(paper.get("abstract"))
-            if row is None or not abstract_is_real(abstract):
+            paper_doi = clean((paper.get("identifiers") or {}).get("doi")) if isinstance(paper.get("identifiers"), dict) else ""
+            if (
+                row is None
+                or not abstract_is_real(abstract)
+                or not _same_paper_candidate(
+                    row,
+                    title=paper.get("title"),
+                    authors=paper.get("authors"),
+                    doi=paper_doi,
+                )
+            ):
                 continue
             row["abstract"] = abstract
             row["pdf_url"] = clean(row.get("pdf_url")) or clean(paper.get("pdf_url"))
@@ -455,7 +520,7 @@ def _acm_checkpoint_path(venue_id: str, year: int, row: dict[str, Any]):
     return _acm_stage_dir(venue_id, year) / f"{stable_id('paper', title_key(row.get('title'))).split(':', 1)[1]}.json"
 
 
-def _restore_acm_checkpoints(venue_id: str, year: int, rows: list[dict[str, Any]]) -> int:
+def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[dict[str, Any]]) -> int:
     restored = 0
     for row in rows:
         checkpoint_path = _acm_checkpoint_path(venue_id, year, row)
@@ -473,7 +538,7 @@ def _restore_acm_checkpoints(venue_id: str, year: int, rows: list[dict[str, Any]
             or clean(payload.get("doi")).lower() != current_doi
             or title_key(saved.get("title")) != current_title
             or saved_doi != current_doi
-            or clean(saved.get("venue")).lower() != clean(DBLP_TEMPLATES[venue_id][0]).lower()
+            or clean(saved.get("venue")).lower() != clean(venue).lower()
             or clean(saved.get("year")) != str(year)
             or not abstract_is_real(saved.get("abstract"))
         ):
@@ -770,8 +835,14 @@ def _batch_openaire_title_enrich(rows: list[dict[str, Any]]) -> list[dict[str, A
                 row = by_title.get(title_key(item.get("mainTitle")))
                 if row is None:
                     continue
-                expected_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
-                if expected_doi and expected_doi not in _openaire_v3_dois(item):
+                candidate_dois = _openaire_v3_dois(item)
+                candidate_doi = next(iter(candidate_dois), "")
+                if not _same_paper_candidate(
+                    row,
+                    title=item.get("mainTitle"),
+                    authors=item.get("authors") or item.get("creators"),
+                    doi=candidate_doi,
+                ):
                     continue
                 descriptions = [clean(value) for value in (item.get("descriptions") or []) if len(clean(value)) >= 80]
                 if descriptions:
@@ -844,6 +915,7 @@ def _chatpaper_page_rows(page_text: str, venue: str, year: int) -> list[dict[str
         source_id = clean(_chatpaper_scalar(payload, value.get("source_id")))
         article_url = clean(_chatpaper_scalar(payload, value.get("article_url")))
         pdf_url = clean(_chatpaper_scalar(payload, value.get("pdf_url")))
+        authors = _chatpaper_scalar(payload, value.get("authors"))
         key = title_key(title)
         if not key or key in seen:
             continue
@@ -852,6 +924,7 @@ def _chatpaper_page_rows(page_text: str, venue: str, year: int) -> list[dict[str
         rows.append({
             "title": title,
             "abstract": abstract if abstract_is_real(abstract) else "",
+            "authors": authors,
             "doi": doi_match.group(0).rstrip(".,)").lower() if doi_match else "",
             "url": f"https://chatpaper.com/paper/{paper_id}" if paper_id.isdigit() else "",
             "pdf_url": pdf_url,
@@ -899,8 +972,7 @@ def _chatpaper_track_ids(venue: str, year: int, cache: dict[str, Any]) -> list[i
     return track_ids
 
 
-def _chatpaper_enrich(rows: list[dict[str, Any]], venue_id: str, year: int) -> dict[str, Any]:
-    venue = DBLP_TEMPLATES[venue_id][0]
+def _chatpaper_enrich(rows: list[dict[str, Any]], venue_id: str, venue: str, year: int) -> dict[str, Any]:
     missing = {title_key(row.get("title")): row for row in rows if not abstract_is_real(row.get("abstract")) and title_key(row.get("title"))}
     stats = {"source": "chatpaper_title_for_acm", "attempted": len(missing), "abstracts_filled": 0, "track_ids": []}
     if not missing:
@@ -917,17 +989,23 @@ def _chatpaper_enrich(rows: list[dict[str, Any]], venue_id: str, year: int) -> d
         if row is None and item_doi:
             row = next((candidate for candidate in missing.values() if clean((candidate.get("identifiers") or {}).get("doi")).lower() == item_doi), None)
         abstract = clean(item.get("abstract"))
-        if row is None or not abstract_is_real(abstract):
-            return False
-        row_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
-        if row_doi and item_doi and row_doi != item_doi:
+        if (
+            row is None
+            or not abstract_is_real(abstract)
+            or not _same_paper_candidate(
+                row,
+                title=item.get("title"),
+                authors=item.get("authors"),
+                doi=item_doi,
+            )
+        ):
             return False
         row["abstract"] = abstract
         row["pdf_url"] = clean(row.get("pdf_url")) or clean(item.get("pdf_url"))
         row.setdefault("metadata", {}).setdefault("indexed_enrichment", []).append({
             "source": "chatpaper_title_for_acm",
             "url": clean(item.get("url")),
-            "identity_gate": "exact_normalized_title_plus_doi_when_available",
+            "identity_gate": "exact_title_plus_exact_doi_or_author_overlap",
         })
         missing.pop(title_key(row.get("title")), None)
         stats["abstracts_filled"] += 1
@@ -999,12 +1077,53 @@ def _chatpaper_enrich(rows: list[dict[str, Any]], venue_id: str, year: int) -> d
     return stats
 
 
-DBLP_TEMPLATES = {
-    "kdd": ("KDD", "https://dblp.org/db/conf/kdd/kdd{year}.xml"),
-    "sigir": ("SIGIR", "https://dblp.org/db/conf/sigir/sigir{year}.xml"),
-    "cikm": ("CIKM", "https://dblp.org/db/conf/cikm/cikm{year}.xml"),
-    "www": ("WWW", "https://dblp.org/db/conf/www/www{year}.xml"),
+WWW_TRACK_LABELS = {
+    "workshop": "Workshop",
+    "econ": "Economics, Online Markets and Human Computation",
+    "graph": "Graph Algorithms and Modeling for the Web",
+    "search": "Search and Retrieval-Augmented AI",
+    "semantics": "Semantics and Knowledge",
+    "social": "Social Networks and Social Media",
+    "systems": "Systems and Infrastructure for Web, Mobile, and Web of Things",
+    "security": "Security and Privacy",
+    "mining": "Web Mining and Content Analysis",
+    "recsys": "User Modeling, Personalization and Recommendation",
+    "industry": "Industry Track",
+    "history": "History of the Web",
+    "demos": "Demonstrations",
+    "short": "Short Papers",
+    "web4good": "Web for Good",
+    "respweb": "Responsible Web",
+    "other": "Best Paper Candidates",
 }
+
+
+def _www_official_track(node: Any) -> str:
+    card = node.find_parent(class_="session-card")
+    if card:
+        code = next(
+            (value.removeprefix("track-") for value in card.get("class") or [] if value.startswith("track-")),
+            "",
+        )
+        if code:
+            return WWW_TRACK_LABELS.get(code, clean(code.replace("-", " ")).title())
+    heading = node.find_previous(["h2", "h3", "h4"])
+    return clean(heading.get_text(" ", strip=True) if heading else "")
+
+
+def _sigir_official_track(node: Any) -> str:
+    match = re.search(r"\[([a-z][a-z-]*)]", clean(node.get_text(" ", strip=True)), re.I)
+    return clean(match.group(1).replace("-", " ")).title() if match else ""
+
+
+def _cikm_official_track(node: Any) -> str:
+    heading = node.find_previous(["h2", "h3", "h4"])
+    return re.sub(
+        r"^SESSION:\s*",
+        "",
+        clean(heading.get_text(" ", strip=True) if heading else ""),
+        flags=re.I,
+    )
 
 
 def _dblp_xml_urls_from_index(index_html: str, index_url: str, venue_id: str, year: int) -> list[str]:
@@ -1031,7 +1150,7 @@ def _dblp_xml_urls_from_index(index_html: str, index_url: str, venue_id: str, ye
     return urls
 
 
-def _dblp_year_xml_urls(venue_id: str, year: int) -> tuple[list[str], list[dict[str, Any]]]:
+def _dblp_year_xml_urls(venue_id: str, year: int, fallback_template: str) -> tuple[list[str], list[dict[str, Any]]]:
     index_url = f"https://dblp.org/db/conf/{venue_id}/index.html"
     try:
         response = _response(index_url, timeout=90)
@@ -1041,38 +1160,19 @@ def _dblp_year_xml_urls(venue_id: str, year: int) -> tuple[list[str], list[dict[
         pass
     # Retain a deterministic fallback for temporary index-page failures.  The
     # subsequent request must still succeed before the crawl can be certified.
-    return [DBLP_TEMPLATES[venue_id][1].format(year=year)], []
+    return [fallback_template.format(year=year)], []
 
 
-def _official_acm_title_seed(venue_id: str, year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Use the same official accepted/proceedings pages prioritized by TASTE.
-
-    These pages are title-pool evidence.  Their rows are subsequently merged with
-    DBLP DOI records and enriched; title-only official pages are never accepted on
-    their own as complete metadata.
-    """
-    urls: list[str] = []
-    if venue_id == "www":
-        urls = [
-            f"https://www{year}.thewebconf.org/program/full-schedule.html",
-            f"https://www{year}.thewebconf.org/accepted/research-tracks.html",
-        ]
-    elif venue_id == "sigir":
-        urls = [
-            f"https://sigir{year}.org/en-AU/pages/program/accepted-papers",
-            f"https://sigir{year}.dei.unipd.it/accepted-papers.html",
-            f"https://sigir{year}.dei.unipd.it/proceedings.html",
-        ]
-    elif venue_id == "cikm":
-        urls = [
-            f"https://www.cikm{year}.org/program/accepted-papers",
-            f"https://cikm{year}.org/program/accepted-papers",
-            f"https://cikm{year}.org/program/proceedings",
-        ]
+def _official_title_pages(
+    year: int,
+    urls: list[str],
+    parser: Callable[[str, str, int, list[dict[str, Any]]], tuple[list[dict[str, Any]], dict[str, Any]]],
+    *,
+    retain_route_errors: bool = False,
+    stop_after_first_catalog: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     rows: list[dict[str, Any]] = []
     receipts: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    venue = DBLP_TEMPLATES[venue_id][0]
     for url in urls:
         try:
             response = get(url, timeout=60)
@@ -1080,76 +1180,268 @@ def _official_acm_title_seed(venue_id: str, year: int) -> tuple[list[dict[str, A
                 receipts.append(receipt(response))
                 continue
             response.raise_for_status()
-        except Exception:
+        except Exception as exc:
+            if retain_route_errors:
+                receipts.append({
+                    "url": url,
+                    "status_code": None,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc)[:500],
+                })
             continue
         page_receipt = receipt(response)
+        page_rows, metrics = parser(response.text, response.url, year, rows)
+        rows.extend(page_rows)
+        page_receipt.update(metrics)
         receipts.append(page_receipt)
-        page_text = response.text
-        if venue_id == "sigir":
-            # Current SIGIR pages place the accepted-paper markup in escaped
-            # Next.js flight data rather than in the visible DOM.
-            page_text = html.unescape(page_text).replace("\\u003c", "<").replace("\\u003e", ">").replace("\\u0026", "&")
-            embedded_paragraphs = "".join(re.findall(r"<p(?:\s[^>]*)?>.*?</p>", page_text, re.I | re.S))
-            soup = BeautifulSoup(embedded_paragraphs, "html.parser")
-        else:
-            soup = BeautifulSoup(page_text, "html.parser")
-        if venue_id == "cikm":
-            candidates = [
-                node for node in soup.find_all("tr")
-                if len(node.find_all("td", recursive=False)) >= 2
-            ]
-        elif venue_id == "sigir":
-            candidates = [node for node in soup.find_all("p") if node.find("i") and re.search(r"\[[a-z]+]", node.get_text(" ", strip=True), re.I)]
-        elif venue_id == "www":
-            candidates = soup.select("li.paper-item") or [node for node in soup.find_all("li") if node.select_one(".paper-id")]
-        else:
-            candidates = soup.select("article, tr, li, .paper, .accepted-paper, .paper-item, .program-item")
-        page_receipt["catalog_candidate_count"] = len(candidates)
-        parsed_before = len(rows)
-        for node in candidates:
-            anchor = node.find("a", href=True)
-            cells = node.find_all(["td", "th"], recursive=False)
-            if venue_id == "cikm" and len(cells) >= 2:
-                title = clean(cells[1].get_text(" ", strip=True))
-            elif venue_id == "cikm":
-                continue
-            elif venue_id == "sigir":
-                title_node = node.find("i")
-                title = clean(title_node.get_text(" ", strip=True) if title_node else "")
-            else:
-                title_node = node.select_one(".title, .paper-title, h3, h4") or anchor
-                title = clean(title_node.get_text(" ", strip=True) if title_node else node.get_text(" ", strip=True))
-                if venue_id in {"www", "sigir"}:
-                    title = re.sub(r"^\s*(?:\([^)]*\)|\[[^]]*\]|[a-z]{1,5}\d{2,})\s*", "", title, flags=re.I)
-                    title = re.split(r"\s+(?:—|–|--)\s+", title, maxsplit=1)[0]
-            title = re.sub(r"^(?:research|applied|paper)\s*[:#-]?\s*", "", title, flags=re.I)
-            key = title_key(title)
-            if not looks_like_title(title) or key in seen or len(title) > 500:
-                continue
-            # Reject navigation and prose blocks mistaken for titles.
-            if len(title.split()) > 40 or any(marker in title.lower() for marker in ("call for papers", "accepted papers", "conference program", "privacy policy")):
-                continue
-            seen.add(key)
-            detail_url = urljoin(url, str(anchor.get("href") or "")) if anchor else ""
-            text = clean(node.get_text(" ", strip=True))
-            doi_match = re.search(r"10\.1145/\d+(?:\.\d+)?", f"{detail_url} {text}", re.I)
-            authors: list[str] = []
-            if venue_id == "cikm" and len(cells) >= 3:
-                for affiliation in cells[2].find_all("i"):
-                    affiliation.decompose()
-                authors = [clean(value) for value in re.split(r"\s*(?:,|\band\b)\s*", cells[2].get_text(" ", strip=True), flags=re.I) if clean(value)]
-            elif venue_id == "www":
-                author_node = node.select_one(".paper-authors")
-                authors = [clean(value) for value in re.split(r"\s*(?:,|\band\b)\s*", author_node.get_text(" ", strip=True) if author_node else "", flags=re.I) if clean(value)]
-            elif venue_id == "sigir" and title_node:
-                remainder = node.get_text(" ", strip=True).replace("\\n", " ")
-                remainder = remainder.split(title, 1)[-1]
-                authors = [clean(value) for value in re.split(r"\s*(?:,|\band\b)\s*", remainder, flags=re.I) if clean(value)]
-            rows.append({"title": title, "abstract": "", "authors": authors, "published": f"{year}-01-01", "year": year, "url": detail_url, "pdf_url": "", "venue": venue, "categories": [], "identifiers": {"doi": doi_match.group(0) if doi_match else ""}, "metadata": {"official_accepted_source": url}})
-        page_receipt["catalog_parsed_count"] = len(rows) - parsed_before
-        if rows:
+        if page_rows and stop_after_first_catalog:
             break
     return rows, receipts
+
+
+def _valid_official_title(title: str) -> bool:
+    lowered = title.lower()
+    return bool(
+        looks_like_title(title)
+        and len(title) <= 500
+        and len(title.split()) <= 40
+        and not any(marker in lowered for marker in (
+            "call for papers", "accepted papers", "conference program", "privacy policy",
+        ))
+    )
+
+
+def _www_title_page(
+    page_html: str,
+    source_url: str,
+    year: int,
+    existing_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    soup = BeautifulSoup(page_html, "html.parser")
+    candidates = soup.select("li.paper-item") or [
+        node for node in soup.find_all("li") if node.select_one(".paper-id")
+    ]
+    by_title = {title_key(row.get("title")): row for row in existing_rows}
+    by_doi = {
+        clean((row.get("identifiers") or {}).get("doi")).lower(): row
+        for row in existing_rows
+        if isinstance(row.get("identifiers"), dict)
+        and clean((row.get("identifiers") or {}).get("doi"))
+    }
+    new_rows: list[dict[str, Any]] = []
+    unique_candidates: set[str] = set()
+    parsed_candidates: set[str] = set()
+    unidentified_candidates: list[str] = []
+    non_paper_candidates: list[str] = []
+    for node in candidates:
+        anchor = node.find("a", href=True)
+        title_node = node.select_one(".title, .paper-title, h3, h4") or anchor
+        title = clean(title_node.get_text(" ", strip=True) if title_node else node.get_text(" ", strip=True))
+        title = re.sub(r"^\s*(?:\([^)]*\)|\[[^]]*\]|[a-z]{1,5}\d{2,})\s*", "", title, flags=re.I)
+        title = re.split(r"\s+(?:—|–|--)\s+", title, maxsplit=1)[0]
+        title = re.sub(r"^(?:research|applied|paper)\s*[:#-]?\s*", "", title, flags=re.I)
+        locator = clean(
+            (anchor.get("data-acm") or anchor.get("href")) if anchor else ""
+        )
+        lowered_title = title.lower()
+        if locator in {"", "#"} and (
+            lowered_title == "panel"
+            or lowered_title.startswith("welcome by ")
+            or "test of time winner presentation" in lowered_title
+        ):
+            non_paper_candidates.append(title)
+            continue
+        if not _valid_official_title(title):
+            unidentified_candidates.append(clean(node.get_text(" ", strip=True))[:200])
+            continue
+        key = title_key(title)
+        identity = f"title:{key}"
+        detail_url = urljoin(source_url, str(anchor.get("href") or "")) if anchor else ""
+        doi_match = re.search(r"10\.1145/\d+(?:\.\d+)?", f"{detail_url} {node.get_text(' ', strip=True)}", re.I)
+        doi = doi_match.group(0).lower() if doi_match else ""
+        unique_candidates.add(identity)
+        track = _www_official_track(node)
+        existing = by_doi.get(doi) if doi else None
+        existing = existing or by_title.get(key)
+        if existing is not None:
+            if track and clean(existing.get("track")) == "Best Paper Candidates" and track != "Best Paper Candidates":
+                existing["categories"] = [track]
+                set_track(existing, track, source="www_official_research_track")
+            parsed_candidates.add(identity)
+            continue
+        author_node = node.select_one(".paper-authors")
+        authors = [
+            clean(value)
+            for value in re.split(
+                r"\s*(?:,|\band\b)\s*",
+                author_node.get_text(" ", strip=True) if author_node else "",
+                flags=re.I,
+            )
+            if clean(value)
+        ]
+        row = {"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": detail_url, "pdf_url": "", "venue": "WWW", "categories": [track] if track else [], "identifiers": {"doi": doi}, "metadata": {"official_accepted_source": source_url}}
+        set_track(row, track, source="www_official_program_section")
+        new_rows.append(row)
+        by_title[key] = row
+        if doi:
+            by_doi[doi] = row
+        parsed_candidates.add(identity)
+    return new_rows, {
+        "catalog_container_count": len(candidates),
+        "catalog_candidate_count": len(candidates) - len(non_paper_candidates),
+        "catalog_unique_candidate_count": len(unique_candidates),
+        "catalog_candidate_identities": sorted(unique_candidates),
+        "catalog_parsed_count": len(parsed_candidates),
+        "catalog_parsed_identities": sorted(parsed_candidates),
+        "catalog_unidentified_candidate_count": len(unidentified_candidates),
+        "catalog_unidentified_candidate_examples": unidentified_candidates[:5],
+        "catalog_unparsed_candidate_count": len(unique_candidates - parsed_candidates),
+        "catalog_non_paper_container_count": len(non_paper_candidates),
+        "catalog_non_paper_container_examples": non_paper_candidates[:5],
+    }
+
+
+def _sigir_title_page(
+    page_html: str,
+    source_url: str,
+    year: int,
+    existing_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    decoded = html.unescape(page_html).replace("\\u003c", "<").replace("\\u003e", ">").replace("\\u0026", "&")
+    embedded = "".join(re.findall(r"<p(?:\s[^>]*)?>.*?</p>", decoded, re.I | re.S))
+    soup = BeautifulSoup(embedded, "html.parser")
+    candidates = [
+        node for node in soup.find_all("p")
+        if node.find("i") and re.search(r"\[[a-z][a-z-]*]", node.get_text(" ", strip=True), re.I)
+    ]
+    seen = {title_key(row.get("title")) for row in existing_rows}
+    rows: list[dict[str, Any]] = []
+    for node in candidates:
+        title_node = node.find("i")
+        title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+        title = re.sub(r"^(?:research|applied|paper)\s*[:#-]?\s*", "", title, flags=re.I)
+        key = title_key(title)
+        if not _valid_official_title(title) or key in seen:
+            continue
+        anchor = node.find("a", href=True)
+        detail_url = urljoin(source_url, str(anchor.get("href") or "")) if anchor else ""
+        text = clean(node.get_text(" ", strip=True))
+        doi_match = re.search(r"10\.1145/\d+(?:\.\d+)?", f"{detail_url} {text}", re.I)
+        remainder = text.replace("\\n", " ").split(title, 1)[-1]
+        authors = [clean(value) for value in re.split(r"\s*(?:,|\band\b)\s*", remainder, flags=re.I) if clean(value)]
+        track = _sigir_official_track(node)
+        row = {"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": detail_url, "pdf_url": "", "venue": "SIGIR", "categories": [track] if track else [], "identifiers": {"doi": doi_match.group(0) if doi_match else ""}, "metadata": {"official_accepted_source": source_url}}
+        set_track(row, track, source="sigir_official_program_section")
+        rows.append(row)
+        seen.add(key)
+    return rows, {"catalog_candidate_count": len(candidates), "catalog_parsed_count": len(rows)}
+
+
+def _cikm_title_page(
+    page_html: str,
+    source_url: str,
+    year: int,
+    existing_rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    soup = BeautifulSoup(page_html, "html.parser")
+    candidates = [node for node in soup.find_all("tr") if len(node.find_all("td", recursive=False)) >= 2]
+    seen = {title_key(row.get("title")) for row in existing_rows}
+    rows: list[dict[str, Any]] = []
+    for node in candidates:
+        cells = node.find_all(["td", "th"], recursive=False)
+        title = clean(cells[1].get_text(" ", strip=True))
+        title = re.sub(r"^(?:research|applied|paper)\s*[:#-]?\s*", "", title, flags=re.I)
+        key = title_key(title)
+        if not _valid_official_title(title) or key in seen:
+            continue
+        anchor = node.find("a", href=True)
+        detail_url = urljoin(source_url, str(anchor.get("href") or "")) if anchor else ""
+        doi_match = re.search(r"10\.1145/\d+(?:\.\d+)?", f"{detail_url} {node.get_text(' ', strip=True)}", re.I)
+        authors: list[str] = []
+        if len(cells) >= 3:
+            for affiliation in cells[2].find_all("i"):
+                affiliation.decompose()
+            authors = [clean(value) for value in re.split(r"\s*(?:,|\band\b)\s*", cells[2].get_text(" ", strip=True), flags=re.I) if clean(value)]
+        track = _cikm_official_track(node)
+        row = {"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": detail_url, "pdf_url": "", "venue": "CIKM", "categories": [track] if track else [], "identifiers": {"doi": doi_match.group(0) if doi_match else ""}, "metadata": {"official_accepted_source": source_url}}
+        set_track(row, track, source="cikm_official_program_section")
+        rows.append(row)
+        seen.add(key)
+    return rows, {"catalog_candidate_count": len(candidates), "catalog_parsed_count": len(rows)}
+
+
+def _official_www_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    rows, receipts = _official_title_pages(
+        year,
+        [
+            f"https://www{year}.thewebconf.org/program/full-schedule.html",
+            f"https://www{year}.thewebconf.org/accepted/research-tracks.html",
+        ],
+        _www_title_page,
+    )
+    candidate_identities = {
+        clean(identity)
+        for item in receipts
+        for identity in item.get("catalog_candidate_identities") or []
+        if clean(identity)
+    }
+    parsed_identities = {
+        clean(identity)
+        for item in receipts
+        for identity in item.get("catalog_parsed_identities") or []
+        if clean(identity)
+    }
+    unidentified_count = sum(
+        int(item.get("catalog_unidentified_candidate_count") or 0)
+        for item in receipts
+    )
+    row_identities = {f"title:{title_key(row.get('title'))}" for row in rows}
+    if unidentified_count or candidate_identities != parsed_identities or candidate_identities != row_identities:
+        raise IncompleteCatalogError(
+            f"WWW {year} official catalog containers do not close over parsed identities: "
+            f"candidates={len(candidate_identities)}, parsed={len(parsed_identities)}, "
+            f"rows={len(row_identities)}, unidentified={unidentified_count}"
+        )
+    if receipts:
+        receipts[-1].update({
+            "catalog_union_candidate_identities": sorted(candidate_identities),
+            "catalog_union_parsed_identities": sorted(parsed_identities),
+            "catalog_union_unique_candidate_count": len(candidate_identities),
+            "catalog_union_unidentified_candidate_count": unidentified_count,
+            "catalog_union_unparsed_candidate_count": len(candidate_identities - parsed_identities),
+        })
+    if any(clean(row.get("track")) == "Best Paper Candidates" for row in rows):
+        raise IncompleteCatalogError(
+            f"WWW {year} award-session papers could not be bound to their scientific research track"
+        )
+    return rows, receipts
+
+
+def _official_sigir_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return _official_title_pages(
+        year,
+        [
+            f"https://sigir{year}.org/en-AU/pages/program/accepted-papers",
+            f"https://sigir{year}.dei.unipd.it/accepted-papers.html",
+            f"https://sigir{year}.dei.unipd.it/proceedings.html",
+        ],
+        _sigir_title_page,
+        stop_after_first_catalog=True,
+    )
+
+
+def _official_cikm_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return _official_title_pages(
+        year,
+        [
+            f"https://www.cikm{year}.org/program/accepted-papers",
+            f"https://cikm{year}.org/program/accepted-papers",
+            f"https://cikm{year}.org/program/proceedings",
+        ],
+        _cikm_title_page,
+        retain_route_errors=True,
+        stop_after_first_catalog=True,
+    )
 
 
 def _official_cikm_proceedings(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1190,11 +1482,11 @@ def _official_cikm_proceedings(year: int) -> tuple[list[dict[str, Any]], list[di
             r"^SESSION:\s*", "", clean(session_node.get_text(" ", strip=True) if session_node else ""), flags=re.I
         )
         seen.add(key)
-        rows.append({
+        row={
             "title": title,
             "abstract": abstract,
             "authors": authors,
-            "published": f"{year}-01-01",
+            "published": "",
             "year": year,
             "url": detail_url,
             "pdf_url": f"https://dl.acm.org/doi/pdf/{doi_match.group(0)}" if doi_match else "",
@@ -1202,7 +1494,9 @@ def _official_cikm_proceedings(year: int) -> tuple[list[dict[str, Any]], list[di
             "categories": [session] if session else [],
             "identifiers": {"doi": doi_match.group(0) if doi_match else ""},
             "metadata": {"official_proceedings_source": url, "session": session},
-        })
+        }
+        set_track(row,session,source="cikm_official_proceedings_session")
+        rows.append(row)
     # A partial/template page is not an authoritative proceedings corpus. The
     # common validator below remains the sole completion gate for every venue.
     result_receipt = {**receipt(response), "catalog_candidate_count": candidate_count, "catalog_parsed_count": len(rows)}
@@ -1248,6 +1542,21 @@ def _official_sigir_program(year: int) -> tuple[list[dict[str, Any]], list[dict[
             continue
         candidate_count += 1
         title = clean(track_pattern.sub("", flattened))
+        if not looks_like_title(title):
+            # A heading can wrap across a column or page boundary. In that
+            # layout the PDF puts ``Pnnn - <prefix>`` in a preceding block and
+            # only ``<suffix> [Track]`` in this block.
+            for _previous_column, _previous_top, previous_text, previous_page in reversed(
+                blocks[max(0, index - 3):index]
+            ):
+                if previous_page not in {page_number, page_number - 1}:
+                    continue
+                prefix = re.match(r"^P\d+\s*[·.-]\s*(.+)$", clean(previous_text), re.I)
+                if prefix:
+                    joined = clean(f"{prefix.group(1)} {title}")
+                    if looks_like_title(joined):
+                        title = joined
+                    break
         if looks_like_title(title):
             headings.append((index, title, match.group(1), page_number))
     rows: list[dict[str, Any]] = []
@@ -1289,19 +1598,21 @@ def _official_sigir_program(year: int) -> tuple[list[dict[str, Any]], list[dict[
             maxsplit=1,
             flags=re.I,
         )[0]
-        rows.append({
+        row={
             "title": title,
             "abstract": abstract if abstract_is_real(abstract) else "",
             "authors": authors,
-            "published": f"{year}-01-01",
+            "published": "",
             "year": year,
             "url": url,
             "pdf_url": "",
             "venue": "SIGIR",
             "categories": [track],
             "identifiers": {},
-            "metadata": {"official_program_source": url, "program_page": page_number, "track": track},
-        })
+            "metadata": {"official_program_source": url, "program_page": page_number},
+        }
+        set_track(row,track,source="sigir_official_program_track")
+        rows.append(row)
     # Reject a cover-only or malformed booklet; individual missing abstracts
     # remain eligible for the same exact-identity fallback used by all ACM rows.
     result_receipt = {**receipt(response), "catalog_candidate_count": candidate_count, "catalog_parsed_count": len(rows)}
@@ -1326,20 +1637,52 @@ def _merge_title_rows(primary: list[dict[str, Any]], enrichment: list[dict[str, 
     return out
 
 
-def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def sigir_official_catalog(year: int):
+    rows, receipts = _official_sigir_program(year)
+    if rows:
+        return rows, receipts
+    return _official_sigir_title_seed(year)
+
+
+def cikm_complete_catalog(year: int):
+    return _official_cikm_proceedings(year)
+
+
+def cikm_official_catalog(year: int):
+    return _official_cikm_title_seed(year)
+
+
+def www_official_catalog(year: int):
+    return _official_www_title_seed(year)
+
+
+def fetch_acm_venue(
+    spec: dict[str, Any],
+    *,
+    venue_name: str,
+    dblp_template: str,
+    count_unique_official_candidates: bool = False,
+    official_catalog_fetcher: Callable[[int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    complete_catalog_fetcher: Callable[[int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    official_route_count: int = 0,
+    retain_official_route_errors: bool = False,
+    official_evidence_kind: str = "official_title_pool",
+    official_candidate_count_field: str = "catalog_candidate_count",
+    final_proof: str = "official_accepted_pool_merged_with_dblp_and_taste_indexed_abstract_enrichment",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     venue_id = clean(spec.get("venue_id")).lower()
-    venue, _template = DBLP_TEMPLATES[venue_id]
+    venue = clean(venue_name)
     year = int(spec["years"][0])
-    if venue_id == "cikm":
-        proceedings_rows, proceedings_receipts = _official_cikm_proceedings(year)
+    if complete_catalog_fetcher is not None:
+        proceedings_rows, proceedings_receipts = complete_catalog_fetcher(year)
         if proceedings_rows:
             discovered_count = int(proceedings_receipts[0].get("catalog_candidate_count") or 0)
             result_rows, details = _finish_rows(
                 spec,
                 proceedings_rows,
-                adapter="cikm_official_proceedings",
+                adapter=f"{venue_id}_official_proceedings",
                 requests=proceedings_receipts,
-                proof="official_cikm_proceedings_page_exhausted_with_embedded_abstracts",
+                proof=f"official_{venue_id}_proceedings_page_exhausted_with_embedded_abstracts",
                 discovered_count=discovered_count,
             )
             details.update({
@@ -1355,17 +1698,12 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
                 },
             })
             return result_rows, details
-    sigir_program_rows: list[dict[str, Any]] = []
-    sigir_program_receipts: list[dict[str, Any]] = []
-    if venue_id == "sigir":
-        sigir_program_rows, sigir_program_receipts = _official_sigir_program(year)
-    urls, index_receipts = _dblp_year_xml_urls(venue_id, year)
-    if sigir_program_rows:
-        official_rows, official_receipts = sigir_program_rows, sigir_program_receipts
-    else:
-        official_rows, official_receipts = _official_acm_title_seed(venue_id, year)
+    urls, index_receipts = _dblp_year_xml_urls(venue_id, year, dblp_template)
+    if official_catalog_fetcher is None:
+        raise ValueError(f"{venue_id} must provide its own official catalog fetcher")
+    official_rows, official_receipts = official_catalog_fetcher(year)
     if not urls and not official_rows:
-        expected_official_routes = {"www": 2, "sigir": 3, "cikm": 3}.get(venue_id, 0)
+        expected_official_routes = official_route_count
         if (
             expected_official_routes
             and len(official_receipts) == expected_official_routes
@@ -1374,8 +1712,16 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
             raise AuthoritativeEmptyCatalog(
                 f"{venue} has no published official catalog for {year}"
             )
+        route_summary = [
+            {
+                "status_code": item.get("status_code"),
+                "error_type": item.get("error_type"),
+            }
+            for item in official_receipts
+        ] if retain_official_route_errors else []
         raise IncompleteCatalogError(
             f"{venue} official catalog routes did not prove absence and DBLP has no {year} entry"
+            + (f"; official_route_results={route_summary}" if route_summary else "")
         )
     rows = []
     requests = [*index_receipts, *official_receipts]
@@ -1402,13 +1748,9 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
                 if match:
                     doi = match.group(1).rstrip(".,)")
                     break
-            rows.append({"title": title, "abstract": "", "authors": authors, "published": f"{year}-01-01", "year": year, "url": next((value for value in ee if value), ""), "pdf_url": next((value for value in ee if re.search(r"\.pdf(?:$|[?#])", value, re.I)), ""), "venue": venue, "categories": [], "identifiers": {"doi": doi, "dblp_key": clean(record.attrib.get("key"))}, "metadata": {"dblp_seed_url": url, "seed_only": True}})
+            rows.append({"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": next((value for value in ee if value), ""), "pdf_url": next((value for value in ee if re.search(r"\.pdf(?:$|[?#])", value, re.I)), ""), "venue": venue, "categories": [], "identifiers": {"doi": doi, "dblp_key": clean(record.attrib.get("key"))}, "metadata": {"dblp_seed_url": url, "seed_only": True}})
     dblp_seed_count = len(rows)
-    if sigir_program_rows:
-        rows = _merge_title_rows(sigir_program_rows, rows)
-        for row in rows:
-            row.setdefault("metadata", {})["official_title_pool_observed"] = True
-    elif official_rows:
+    if official_rows:
         official_keys = {title_key(row.get("title")) for row in official_rows}
         # The official directory defines the corpus. DBLP may enrich exact
         # matches but cannot silently append rows outside that directory.
@@ -1417,18 +1759,10 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
             row.setdefault("metadata", {})["official_title_pool_observed"] = (
                 title_key(row.get("title")) in official_keys
             )
-    if sigir_program_rows:
-        source_candidate_count = int(sigir_program_receipts[0].get("catalog_candidate_count") or 0)
-        completion_evidence = {
-            "kind": "official_program",
-            "channel": venue_id,
-            "year": year,
-            "observed_count": len(sigir_program_rows),
-            "source_candidate_count": source_candidate_count,
-        }
-    elif official_rows:
+    if official_rows:
+        candidate_count_field = official_candidate_count_field
         source_candidate_count = max(
-            (int(item.get("catalog_candidate_count") or 0) for item in official_receipts),
+            (int(item.get(candidate_count_field) or 0) for item in official_receipts),
             default=0,
         )
         if source_candidate_count != len(official_rows):
@@ -1437,34 +1771,30 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
                 f"but parsed {len(official_rows)} unique rows"
             )
         completion_evidence = {
-            "kind": "official_title_pool",
+            "kind": official_evidence_kind,
             "channel": venue_id,
             "year": year,
             "observed_count": len(official_rows),
             "source_candidate_count": source_candidate_count,
-        }
-    elif urls and year < datetime.now(timezone.utc).year:
-        completion_evidence = {
-            "kind": "stabilized_dblp_catalog",
-            "channel": venue_id,
-            "year": year,
-            "observed_count": len(rows),
-            "source_candidate_count": len(rows),
-            "source_volume_count": len(urls),
+            "source_candidate_count_kind": (
+                "unique_official_paper_identity"
+                if count_unique_official_candidates
+                else "official_catalog_container"
+            ),
         }
     else:
         raise IncompleteCatalogError(
-            f"{venue} {year} has no structured official or stabilized DBLP catalog evidence"
+            f"{venue} {year} has no structured official catalog evidence"
         )
     discovered_count = len(rows)
-    restored_checkpoints = _restore_acm_checkpoints(venue_id, year, rows)
+    restored_checkpoints = _restore_acm_checkpoints(venue_id, venue, year, rows)
     _batch_local_arxiv_enrich(rows)
     # TASTE permits indexed abstract enrichment for ACM venues, but never accepts
     # the DBLP title seed by itself as a verified cache.
     _batch_openalex_enrich(rows)
     _batch_semantic_scholar_enrich(rows)
     _batch_openaire_enrich(rows)
-    chatpaper_stats = _chatpaper_enrich(rows, venue_id, year)
+    chatpaper_stats = _chatpaper_enrich(rows, venue_id, venue, year)
     # ChatPaper venue pages resolve many current-year ACM titles in a handful
     # of requests.  Run that high-yield exact-title source before OpenAIRE's
     # five-title search so one conference cannot consume the anonymous
@@ -1509,10 +1839,7 @@ def fetch_acm_venue(spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[st
             arxiv_attempts += max(0, after - before_by_title[title_key(row.get("title"))])
             _save_acm_checkpoint(venue_id, year, row)
             _write_acm_progress(venue_id, year, rows, "indexed_fallback_enrichment")
-    if sigir_program_rows:
-        proof = "official_sigir_program_pdf_exhausted_with_exact_identity_enrichment"
-    else:
-        proof = "official_accepted_pool_merged_with_dblp_and_taste_indexed_abstract_enrichment" if official_rows else "complete_dblp_title_pool_with_taste_indexed_abstract_enrichment"
+    proof = final_proof
     result_rows, details = _finish_rows(
         spec,
         rows,

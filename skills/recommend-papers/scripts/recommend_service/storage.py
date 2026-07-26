@@ -29,13 +29,11 @@ def env_path(name: str, fallback: Path, *, ignore_relative: bool = False) -> Pat
 
 XDG_STATE_HOME = env_path("XDG_STATE_HOME", Path.home() / ".local" / "state", ignore_relative=True)
 XDG_CACHE_HOME = env_path("XDG_CACHE_HOME", Path.home() / ".cache", ignore_relative=True)
-_legacy_state_override = str(os.environ.get("RECOMMEND_PAPERS_DATA_DIR") or "").strip()
 STATE_ROOT = env_path(
     "RECOMMEND_PAPERS_STATE_DIR",
-    env_path("RECOMMEND_PAPERS_DATA_DIR", XDG_STATE_HOME / APP_NAMESPACE) if _legacy_state_override else XDG_STATE_HOME / APP_NAMESPACE,
+    XDG_STATE_HOME / APP_NAMESPACE,
 )
 CACHE_ROOT = env_path("RECOMMEND_PAPERS_CACHE_DIR", XDG_CACHE_HOME / APP_NAMESPACE)
-# Compatibility alias for internal modules written before the XDG state migration.
 DATA_ROOT = STATE_ROOT
 RUNS_ROOT = DATA_ROOT / "runs"
 METADATA_CACHE_ROOT = CACHE_ROOT / "metadata"
@@ -83,17 +81,13 @@ def git_root_for(path: Path) -> Path | None:
     return None
 
 
-def allow_git_writes() -> bool:
-    return str(os.environ.get("RECOMMEND_PAPERS_ALLOW_GIT_WRITES") or "").strip().lower() in {"1", "true", "yes"}
-
-
 def safe_write_target(path: Path) -> Path:
     target = path.expanduser().resolve(strict=False)
     root = git_root_for(target)
-    if root is not None and not allow_git_writes():
+    if root is not None:
         raise ValueError(
             f"Refusing to write recommend-papers runtime data inside Git repository {root}: {target}. "
-            "Use the external run directory or explicitly set RECOMMEND_PAPERS_ALLOW_GIT_WRITES=1."
+            "Use the external run directory."
         )
     return target
 

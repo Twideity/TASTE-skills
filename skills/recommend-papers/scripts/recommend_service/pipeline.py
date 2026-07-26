@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-import random
-import secrets
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from .channels.registry import canonical as canonical_channel
 from .fulltext import acquire_many
 from .metadata import clean, deduplicate, fetch_source, paper_identity, validate_plan
 from .channels.runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError
@@ -28,7 +26,7 @@ def _number(value: Any, *, label: str, minimum: float = 0, maximum: float = 100)
         result = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} must be numeric") from exc
-    if result < minimum or result > maximum:
+    if not math.isfinite(result) or result < minimum or result > maximum:
         raise ValueError(f"{label} must be between {minimum} and {maximum}")
     return result
 
@@ -318,224 +316,13 @@ def build_shortlist(run_dir: Path, scores_path: Path, target: int | None) -> dic
     return payload
 
 
-def build_random_venue_shortlist(run_dir: Path, per_venue: int, seed: int | None = None) -> dict[str, Any]:
-    """Select an auditable uniform sample independently within every planned venue."""
-    directory = require_run(run_dir)
-    plan = _require_stage_allowed(directory, "shortlist")
-    _require_plan_unchanged(directory, plan)
-    metadata = read_json(directory / "metadata.json", {})
-    papers = metadata.get("papers") if isinstance(metadata, dict) else None
-    if not isinstance(papers, list) or not papers:
-        raise ValueError("metadata.json is missing or empty")
-    if metadata.get("status") != "complete":
-        raise ValueError("metadata coverage is incomplete; repair all source receipts before random sampling")
-    if per_venue < 1:
-        raise ValueError("--per-venue must be a positive integer")
-
-    source_receipts = (
-        metadata.get("source_receipts")
-        if isinstance(metadata.get("source_receipts"), list)
-        else []
-    )
-    venue_sources: list[tuple[str, int]] = []
-    for index, source in enumerate(plan.get("sources") or []):
-        if clean(source.get("type")).lower() != "venue":
-            raise ValueError("random-venue-shortlist supports venue-only plans")
-        venue = canonical_channel(source.get("venue_id") or source.get("venue"))
-        source_receipt = source_receipts[index] if index < len(source_receipts) else {}
-        effective_source = (
-            source_receipt.get("effective_source")
-            if isinstance(source_receipt, dict) and isinstance(source_receipt.get("effective_source"), dict)
-            else source
-        )
-        years = effective_source.get("years") or []
-        if not venue or len(years) != 1:
-            raise ValueError(f"sources[{index}] must identify exactly one venue and year")
-        key = (venue, int(years[0]))
-        if key in venue_sources:
-            raise ValueError(f"Duplicate planned venue/year: {venue} {years[0]}")
-        venue_sources.append(key)
-
-    candidates: dict[tuple[str, int], list[dict[str, Any]]] = {key: [] for key in venue_sources}
-    for paper in papers:
-        if not isinstance(paper, dict):
-            continue
-        try:
-            key = (canonical_channel(paper.get("venue")), int(paper.get("year") or 0))
-        except (TypeError, ValueError):
-            continue
-        if key in candidates:
-            candidates[key].append(paper)
-    short = {f"{venue}:{year}": len(rows) for (venue, year), rows in candidates.items() if len(rows) < per_venue}
-    if short:
-        raise ValueError(f"Not enough metadata papers for per-venue sampling: {short}")
-
-    actual_seed = int(seed if seed is not None else secrets.randbits(64))
-    generator = random.Random(actual_seed)
-    selected: list[dict[str, Any]] = []
-    strata: list[dict[str, Any]] = []
-    for venue, year in venue_sources:
-        population = sorted(candidates[(venue, year)], key=paper_identity)
-        sample = generator.sample(population, per_venue)
-        selected.extend(sample)
-        strata.append({
-            "venue": venue,
-            "year": year,
-            "population_count": len(population),
-            "sample_count": len(sample),
-            "identities": [paper_identity(item) for item in sample],
-        })
-
-    target_count = per_venue * len(venue_sources)
-    planned_target = (plan.get("workflow") or {}).get("shortlist_target")
-    if planned_target is not None and int(planned_target) != target_count:
-        raise ValueError(
-            f"Random venue sample size {target_count} conflicts with workflow.shortlist_target={planned_target}"
-        )
-    payload = {
-        "schema_version": 1,
-        "run_id": directory.name,
-        "status": "complete",
-        "selection_method": "uniform_random_without_replacement_stratified_by_venue",
-        "seed": actual_seed,
-        "per_venue": per_venue,
-        "replacement_round": 0,
-        "replacement_count": 0,
-        "replacement_count_last_round": 0,
-        "replacement_count_total": 0,
-        "attempted_identities": sorted(paper_identity(item) for item in selected),
-        "attempted_identity_count": len(selected),
-        "target_count": target_count,
-        "actual_count": len(selected),
-        "shortfall": 0,
-        "strata": strata,
-        "papers": selected,
-        "metadata_fingerprint": metadata.get("metadata_fingerprint"),
-        "generated_at": now_iso(),
-    }
-    write_json(directory / "shortlist.json", payload)
-    update_run(directory, stage="shortlist_ready", counts={
-        "metadata_papers": len(papers),
-        "shortlist_target": target_count,
-        "shortlist_actual": len(selected),
-        "shortlist_venues": len(venue_sources),
-        "shortlist_per_venue": per_venue,
-        "random_replacement_round": 0,
-        "random_replacements": 0,
-        "random_replacements_last_round": 0,
-        "random_replacements_total": 0,
-        "random_attempted_identities_total": len(selected),
-    })
-    return payload
-
-
-def replace_failed_random_venue_papers(run_dir: Path) -> dict[str, Any]:
-    """Keep acquired papers and draw same-venue replacements for failed random picks."""
-    directory = require_run(run_dir)
-    plan = _require_stage_allowed(directory, "fulltext")
-    _require_plan_unchanged(directory, plan)
-    shortlist = read_json(directory / "shortlist.json", {})
-    fulltext = read_json(directory / "full_text_results.json", {})
-    metadata = read_json(directory / "metadata.json", {})
-    if shortlist.get("selection_method") != "uniform_random_without_replacement_stratified_by_venue":
-        raise ValueError("replace-failed-random-venue requires a random venue shortlist")
-    if fulltext.get("shortlist_fingerprint") != stable_hash(shortlist):
-        raise ValueError("full_text_results.json is stale for the current shortlist")
-    items = fulltext.get("items") if isinstance(fulltext.get("items"), list) else []
-    if not items:
-        raise ValueError("full_text_results.json has no acquisition results")
-    per_venue = int(shortlist.get("per_venue") or 0)
-    seed = int(shortlist.get("seed"))
-    replacement_round = int(shortlist.get("replacement_round") or 0) + 1
-    ready = {
-        paper_identity(item.get("paper") or {}): item.get("paper")
-        for item in items
-        if isinstance(item, dict) and item.get("full_text_available") is True and isinstance(item.get("paper"), dict)
-    }
-    attempted = set(clean(value) for value in shortlist.get("attempted_identities") or [])
-    attempted.update(paper_identity(item) for item in shortlist.get("papers") or [] if isinstance(item, dict))
-    metadata_papers = metadata.get("papers") if isinstance(metadata.get("papers"), list) else []
-    population: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    for paper in metadata_papers:
-        if not isinstance(paper, dict):
-            continue
-        try:
-            key = (canonical_channel(paper.get("venue")), int(paper.get("year") or 0))
-        except (TypeError, ValueError):
-            continue
-        population.setdefault(key, []).append(paper)
-
-    selected: list[dict[str, Any]] = []
-    strata: list[dict[str, Any]] = []
-    replacement_count = 0
-    for prior in shortlist.get("strata") or []:
-        venue, year = canonical_channel(prior.get("venue")), int(prior.get("year") or 0)
-        prior_ids = [clean(value) for value in prior.get("identities") or []]
-        kept = [ready[identity] for identity in prior_ids if identity in ready]
-        needed = per_venue - len(kept)
-        available = sorted(
-            (paper for paper in population.get((venue, year), []) if paper_identity(paper) not in attempted),
-            key=paper_identity,
-        )
-        if len(available) < needed:
-            raise ValueError(
-                f"No untried same-venue replacements remain for {venue} {year}: needed={needed}, available={len(available)}"
-            )
-        generator = random.Random(f"{seed}:{replacement_round}:{venue}:{year}")
-        replacements = generator.sample(available, needed)
-        replacement_count += len(replacements)
-        current = [*kept, *replacements]
-        selected.extend(current)
-        strata.append({
-            "venue": venue,
-            "year": year,
-            "population_count": len(population.get((venue, year), [])),
-            "sample_count": len(current),
-            "kept_ready_count": len(kept),
-            "replacement_count": len(replacements),
-            "identities": [paper_identity(item) for item in current],
-        })
-    if replacement_count == 0:
-        raise ValueError("Every random venue selection already has acquired full text; no replacements are needed")
-    attempted.update(paper_identity(item) for item in selected)
-    target_count = int(shortlist.get("target_count") or len(selected))
-    replacement_count_total = max(0, len(attempted) - target_count)
-    payload = {
-        **shortlist,
-        "status": "complete",
-        "replacement_round": replacement_round,
-        "replacement_count": replacement_count,
-        "replacement_count_last_round": replacement_count,
-        "replacement_count_total": replacement_count_total,
-        "attempted_identities": sorted(attempted),
-        "attempted_identity_count": len(attempted),
-        "strata": strata,
-        "papers": selected,
-        "actual_count": len(selected),
-        "generated_at": now_iso(),
-    }
-    write_json(directory / "shortlist.json", payload)
-    update_run(directory, stage="shortlist_ready", status="active", counts={
-        "shortlist_target": len(selected),
-        "shortlist_actual": len(selected),
-        "random_replacement_round": replacement_round,
-        "random_replacements": replacement_count_total,
-        "random_replacements_last_round": replacement_count,
-        "random_replacements_total": replacement_count_total,
-        "random_attempted_identities_total": len(attempted),
-    })
-    return payload
-
-
 def _fulltext_round_incident(
     result: dict[str, Any],
     shortlist: dict[str, Any],
     archive_path: Path,
     invocation_index: int,
 ) -> dict[str, Any]:
-    attempted_identity_count = int(shortlist.get("attempted_identity_count") or len(shortlist.get("attempted_identities") or []))
-    target_count = int(shortlist.get("target_count") or len(shortlist.get("papers") or []))
-    replacement_count_total = int(shortlist.get("replacement_count_total") or max(0, attempted_identity_count - target_count))
+    attempted_identity_count = len(shortlist.get("papers") or [])
     failure_steps: dict[str, int] = {}
     unavailable_by_venue: dict[str, int] = {}
     for item in result.get("items") or []:
@@ -587,9 +374,6 @@ def _fulltext_round_incident(
         "kind": "fulltext_round",
         "at": result.get("completed_at") or now_iso(),
         "invocation_index": invocation_index,
-        "random_replacement_round": int(shortlist.get("replacement_round") or 0),
-        "random_replacement_count_last_round": int(shortlist.get("replacement_count_last_round") or shortlist.get("replacement_count") or 0),
-        "random_replacement_count_total": replacement_count_total,
         "attempted_identity_count": attempted_identity_count,
         "status": result.get("status"),
         "requested_count": int(result.get("requested_count") or 0),
@@ -618,17 +402,11 @@ def _archive_fulltext_round(
                 continue
         invocation_index = max(indices, default=-1) + 1
         archive_path = history_dir / f"{invocation_index:04d}.json"
-        attempted_identity_count = int(shortlist.get("attempted_identity_count") or len(shortlist.get("attempted_identities") or []))
-        target_count = int(shortlist.get("target_count") or len(shortlist.get("papers") or []))
-        replacement_count_total = int(shortlist.get("replacement_count_total") or max(0, attempted_identity_count - target_count))
         archived = {
             **result,
             "history_schema_version": 1,
             "history_invocation_index": invocation_index,
-            "random_replacement_round": int(shortlist.get("replacement_round") or 0),
-            "random_replacement_count_last_round": int(shortlist.get("replacement_count_last_round") or shortlist.get("replacement_count") or 0),
-            "random_replacement_count_total": replacement_count_total,
-            "attempted_identity_count": attempted_identity_count,
+            "attempted_identity_count": len(shortlist.get("papers") or []),
         }
         write_json(archive_path, archived)
     return archive_path, invocation_index, _fulltext_round_incident(result, shortlist, archive_path, invocation_index)
@@ -636,6 +414,11 @@ def _archive_fulltext_round(
 
 def run_fulltext(run_dir: Path, workers: int) -> dict[str, Any]:
     directory = require_run(run_dir)
+    with run_lock(directory, "fulltext"):
+        return _run_fulltext_locked(directory, workers)
+
+
+def _run_fulltext_locked(directory: Path, workers: int) -> dict[str, Any]:
     plan = _require_stage_allowed(directory, "fulltext")
     _require_plan_unchanged(directory, plan)
     shortlist = read_json(directory / "shortlist.json", {})
@@ -654,9 +437,6 @@ def run_fulltext(run_dir: Path, workers: int) -> dict[str, Any]:
     result["history_entry_path"] = str(archive_path)
     result["history_invocation_index"] = invocation_index
     write_json(directory / "full_text_results.json", result)
-    attempted_total = int(shortlist.get("attempted_identity_count") or len(shortlist.get("attempted_identities") or papers))
-    target_total = int(shortlist.get("target_count") or len(papers))
-    replacement_total = int(shortlist.get("replacement_count_total") or max(0, attempted_total - target_total))
     requested = int(result.get("requested_count") or 0)
     ready = int(result.get("full_text_ready_count") or 0)
     update_run(
@@ -667,11 +447,6 @@ def run_fulltext(run_dir: Path, workers: int) -> dict[str, Any]:
             "requested": requested,
             "completed": requested,
             "ready": ready,
-            "random_replacement_round": int(shortlist.get("replacement_round") or 0),
-            "random_replacements": replacement_total,
-            "random_replacements_last_round": int(shortlist.get("replacement_count_last_round") or shortlist.get("replacement_count") or 0),
-            "random_replacements_total": replacement_total,
-            "random_attempted_identities_total": attempted_total,
             "fulltext_history_entries": invocation_index + 1,
         },
         warnings=[] if ready == requested else [f"Full text unavailable for {requested - ready} papers"],

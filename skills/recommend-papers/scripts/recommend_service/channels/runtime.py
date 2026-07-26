@@ -36,6 +36,26 @@ def clean(value: Any) -> str:
     return " ".join(str(value or "").split())
 
 
+def set_track(row: dict[str, Any], track: Any, *, source: str) -> str:
+    """Bind one official scientific/program track to both public metadata views."""
+    label = clean(track)
+    metadata = row.setdefault("metadata", {})
+    row["track"] = label
+    metadata["track"] = label
+    metadata["track_source"] = clean(source)
+    return label
+
+
+def set_presentation_type(row: dict[str, Any], value: Any, *, source: str) -> str:
+    """Bind an official oral/spotlight/poster label without overloading track."""
+    label = clean(value).lower()
+    metadata = row.setdefault("metadata", {})
+    row["presentation_type"] = label
+    metadata["presentation_type"] = label
+    metadata["presentation_source"] = clean(source)
+    return label
+
+
 def clean_abstract(value: Any) -> str:
     return _ABSTRACT_UI_CONTROL_RE.sub("", clean(value)).strip()
 
@@ -86,6 +106,11 @@ def required_metadata_audit(
     missing_counts = {field: 0 for field in required_fields}
     examples: dict[str, list[str]] = {field: [] for field in required_fields}
     malformed = 0
+    track_mismatches: list[str] = []
+    presentation_mismatches: list[str] = []
+    invalid_presentations: list[str] = []
+    require_track = "track" in required_fields
+    require_presentation = "presentation_type" in required_fields
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
             malformed += 1
@@ -101,12 +126,32 @@ def required_metadata_audit(
             missing_counts[field] += 1
             if len(examples[field]) < 5:
                 examples[field].append(label)
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if require_track:
+            public_track = clean(row.get("track"))
+            nested_track = clean(metadata.get("track"))
+            if public_track != nested_track and len(track_mismatches) < 5:
+                track_mismatches.append(label)
+        if require_presentation:
+            public_presentation = clean(row.get("presentation_type")).lower()
+            nested_presentation = clean(metadata.get("presentation_type")).lower()
+            if public_presentation != nested_presentation and len(presentation_mismatches) < 5:
+                presentation_mismatches.append(label)
+            if public_presentation not in {"oral", "spotlight", "poster"} and len(invalid_presentations) < 5:
+                invalid_presentations.append(label)
     return {
         "required_fields": list(required_fields),
         "missing_required_field_counts": missing_counts,
         "missing_required_field_examples": examples,
         "malformed_record_count": malformed,
-        "required_metadata_complete": bool(rows) and not malformed and not any(missing_counts.values()),
+        "track_mismatch_examples": track_mismatches,
+        "presentation_mismatch_examples": presentation_mismatches,
+        "invalid_presentation_examples": invalid_presentations,
+        "required_metadata_complete": bool(rows) and not malformed
+        and not any(missing_counts.values())
+        and not track_mismatches
+        and not presentation_mismatches
+        and not invalid_presentations,
     }
 
 
@@ -182,6 +227,7 @@ def checkpointed_details(
 ) -> dict[str, int]:
     """Resume deterministic per-paper detail enrichment outside the cache."""
     stage_dir = _detail_stage_dir(spec, adapter)
+    required_fields = tuple(spec.get("_channel_required_metadata_fields") or ())
     pending: list[tuple[dict[str, Any], Path, str]] = []
     restored = 0
     for row in rows:
@@ -198,9 +244,28 @@ def checkpointed_details(
             and clean(payload.get("checkpoint_key")) == checkpoint_key
             and abstract_is_real(saved.get("abstract"))
         ):
+            catalog_row = dict(row)
+            catalog_fields = {
+                key: row[key]
+                for key in ("track", "presentation_type", "categories")
+                if key in row
+            }
+            catalog_metadata = dict(row.get("metadata") or {})
             row.update(saved)
-            row.setdefault("metadata", {})["detail_checkpoint_reused"] = True
-            restored += 1
+            saved_metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            row["metadata"] = {**saved_metadata, **catalog_metadata}
+            row.update(catalog_fields)
+            reusable = (
+                not required_fields
+                or required_metadata_audit([row], required_fields)["required_metadata_complete"]
+            )
+            if reusable:
+                row.setdefault("metadata", {})["detail_checkpoint_reused"] = True
+                restored += 1
+            else:
+                row.clear()
+                row.update(catalog_row)
+                pending.append((row, path, checkpoint_key))
         else:
             pending.append((row, path, checkpoint_key))
 
@@ -212,7 +277,14 @@ def checkpointed_details(
         row, path, checkpoint_key = item
         try:
             enrich(row)
-            if abstract_is_real(row.get("abstract")):
+            complete = (
+                abstract_is_real(row.get("abstract"))
+                and (
+                    not required_fields
+                    or required_metadata_audit([row], required_fields)["required_metadata_complete"]
+                )
+            )
+            if complete:
                 write_json(path, {
                     "schema_version": 1,
                     "checkpoint_key": checkpoint_key,
@@ -266,6 +338,13 @@ def finish(
             f"{adapter} full-metadata crawl incomplete: records={len(rows)}, "
             f"discovered={discovered}, invalid_abstracts={len(invalid)}, "
             f"examples={invalid[:5]}"
+        )
+    required_fields = tuple(spec.get("_channel_required_metadata_fields") or ())
+    if required_fields:
+        assert_required_metadata(
+            clean(spec.get("venue_id") or spec.get("venue")) or adapter,
+            rows,
+            required_fields,
         )
     result = {
         "status": "complete", "complete_catalog": True, "exhausted": True,
