@@ -125,7 +125,6 @@ CHANNEL = conference_channel(
     primary_identifiers=FULLTEXT_IDENTIFIERS,
     official_fulltext_hosts=FULLTEXT_HOSTS, fulltext_schema=4,
     official_fulltext_url_patterns=FULLTEXT_URL_PATTERNS,
-    legacy_fulltext_schemas=(2, 3), venue_tokens=("acl",),
+    venue_tokens=("acl",),
     owner_hosts=("aclanthology.org",), owner_path_markers=(".acl-",),
-    legacy_metadata_schemas=(2,),
 )

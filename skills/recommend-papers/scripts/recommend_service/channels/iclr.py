@@ -89,6 +89,6 @@ CHANNEL=conference_channel(
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
-    venue_tokens=("iclr",),legacy_metadata_schemas=(2,),
+    fulltext_schema=4,
+    venue_tokens=("iclr",),
 )

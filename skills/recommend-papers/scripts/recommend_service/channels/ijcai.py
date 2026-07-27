@@ -51,9 +51,11 @@ def _detail(row):
     if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_ijcai_pdf")
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 def _accepted(html,year,url,track):
-    s=BeautifulSoup(html,"html.parser"); rows=[]; seen=set(); containers=s.select(".ij-paper")
+    s=BeautifulSoup(html,"html.parser"); rows=[]; seen=set(); containers=s.select(".ij-paper"); candidate_count=0
     for node in containers:
         t=node.select_one(".ij-ptitle"); title=clean(t.get_text(" ",strip=True) if t else "")
+        if _key(title)=="title tbd":continue
+        candidate_count+=1
         if not looks_like_title(title) or _key(title) in seen:continue
         seen.add(_key(title)); pidnode=node.select_one(".ij-pid"); pid=clean(pidnode.get_text(" ",strip=True) if pidnode else "").lstrip("#")
         authors=[clean(x.get_text(" ",strip=True)) for x in node.select(".ij-author")]; abstract=node.select_one(".ij-abstract")
@@ -62,7 +64,7 @@ def _accepted(html,year,url,track):
         rows.append(row)
     for row in rows:
         if not abstract_is_real(row.get("abstract")): exact_identity_enrich(row)
-    return rows,len(containers)
+    return rows,candidate_count
 def fetch_metadata(spec):
     year=int(spec["years"][0]); list_url=f"https://www.ijcai.org/proceedings/{year}/"; r=get(list_url,timeout=60); requests=[receipt(r)]; rows=[]
     if r.ok:
@@ -122,6 +124,6 @@ CHANNEL=conference_channel(
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("ijcai.org",),
 )

@@ -8,6 +8,7 @@ from .base import (
     Channel,
     FullTextCachePolicy,
     FullTextPolicy,
+    MetadataCachePathBuilder,
     MetadataPolicy,
     annual_metadata_cache_path,
 )
@@ -32,7 +33,6 @@ def conference_channel(
     pdf_workers: int,
     required_metadata_fields: tuple[str, ...],
     pdf_builder: Callable,
-    cached_pdf_builder: Callable | None = None,
     fulltext_identity_validator: Callable,
     official_fulltext_candidate_kinds: Iterable[str],
     fulltext_fallback_routes: Iterable[str],
@@ -40,13 +40,12 @@ def conference_channel(
     official_fulltext_hosts: Iterable[str],
     official_fulltext_url_patterns: Iterable[str] = (),
     fulltext_schema: int,
-    legacy_fulltext_schemas: tuple[int, ...],
     owner_hosts: Iterable[str] = (),
     owner_path_markers: Iterable[str] = (),
     venue_tokens: Iterable[str] = (),
     accepted_adapters: Iterable[str] = (),
     completion_evidence_kinds: Iterable[str] = (),
-    legacy_metadata_schemas: tuple[int, ...] = (),
+    metadata_cache_path: MetadataCachePathBuilder | None = None,
     edition_year_parity: int | None = None,
     year_lookback: int = 3,
     allow_pmc_xml: bool = False,
@@ -105,9 +104,6 @@ def conference_channel(
     def channel_candidates(paper: dict[str, Any]) -> list[dict[str, Any]]:
         return normalized_candidates(pdf_builder, paper)
 
-    def cached_channel_candidates(paper: dict[str, Any]) -> list[dict[str, Any]]:
-        return normalized_candidates(cached_pdf_builder or pdf_builder, paper)
-
     return Channel(
         id=channel_id,
         kind="conference",
@@ -129,10 +125,8 @@ def conference_channel(
                 accepted_adapters=accepted_adapters,
                 completion_evidence_kinds=completion_evidence_kinds,
             ),
-            cache_path=annual_metadata_cache_path(channel_id),
+            cache_path=metadata_cache_path or annual_metadata_cache_path(channel_id),
             required_fields=required_metadata_fields,
-            legacy_row_upgrader=dict,
-            legacy_schemas=legacy_metadata_schemas,
             edition_year_parity=edition_year_parity,
             year_lookback=year_lookback,
         ),
@@ -144,11 +138,9 @@ def conference_channel(
             official_candidate_kinds=official_kinds,
             fallback_routes=fallback_routes,
             allow_pmc_xml=allow_pmc_xml,
-            cached_candidates=cached_channel_candidates,
         ),
         fulltext_cache=FullTextCachePolicy(
             schema=fulltext_schema,
-            legacy_schemas=legacy_fulltext_schemas,
             identity_builder=cache_identity,
             alias_builder=cache_aliases,
             matcher=channel_cache_matcher(

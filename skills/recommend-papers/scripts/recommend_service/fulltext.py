@@ -19,6 +19,7 @@ from filelock import FileLock
 
 from .credentials import openreview_settings
 from .channels import channel_for_paper
+from .channels.shared import google_docs_viewer_pdf
 from .http import bounded_request_policy, cooldown_remaining, get, receipt, service_call, service_for
 from .metadata import clean, paper_identity
 from .storage import DATA_ROOT, FULLTEXT_CACHE_ROOT, now_iso, read_json, safe_write_target, stable_hash, update_run, write_json, write_text
@@ -607,16 +608,23 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
                 attempts.append(attempt)
                 continue
             try:
-                response = get(url, timeout=45)
-                attempt.update(receipt(response))
-                content = response.content
-                if not response.ok:
-                    attempt["accepted"] = False
-                    if response.status_code == 403 and "openreview.net" in url:
-                        attempt["reason"] = "challenge_403"
-                elif not content.startswith(b"%PDF"):
-                    attempt.update({"accepted": False, "reason": "not_pdf"})
+                viewer_source = clean(candidate.get("viewer_source_pdf_url"))
+                if viewer_source:
+                    content, viewer_result = google_docs_viewer_pdf(viewer_source)
+                    attempt["viewer_resolution"] = viewer_result
+                    if not content:
+                        attempt.update({"accepted": False, "reason": "viewer_pdf_unavailable"})
                 else:
+                    response = get(url, timeout=45)
+                    attempt.update(receipt(response))
+                    content = response.content
+                    if not response.ok:
+                        attempt["accepted"] = False
+                        if response.status_code == 403 and "openreview.net" in url:
+                            attempt["reason"] = "challenge_403"
+                    elif not content.startswith(b"%PDF"):
+                        attempt.update({"accepted": False, "reason": "not_pdf"})
+                if content and content.startswith(b"%PDF"):
                     text, pdf_path, attempt = _validate_pdf_content(paper, content, target_dir, attempt)
                     if text:
                         attempts.append(attempt)
@@ -869,29 +877,20 @@ def _transient_acquisition(*groups: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def cache_key(
-    paper: dict[str, Any],
-    schema_version: int | None = None,
-) -> str:
+def cache_key(paper: dict[str, Any]) -> str:
     channel = channel_for_paper(paper)
-    schema = channel.fulltext_schema if schema_version is None else int(schema_version)
-    return stable_hash({"schema": schema, "identity": channel.fulltext_identity(paper)})
+    return stable_hash({
+        "schema": channel.fulltext_schema,
+        "identity": channel.fulltext_identity(paper),
+    })
 
 
 def _cache_channel(paper: dict[str, Any]) -> str:
     return channel_for_paper(paper).id
 
 
-def cache_directory(
-    paper: dict[str, Any],
-    schema_version: int | None = None,
-) -> Path:
-    return FULLTEXT_CACHE_ROOT / _cache_channel(paper) / cache_key(paper, schema_version)
-
-
-def _legacy_cache_directory(paper: dict[str, Any], schema_version: int) -> Path:
-    key = stable_hash({"schema": schema_version, "identity": paper_identity(paper)})
-    return FULLTEXT_CACHE_ROOT / _cache_channel(paper) / key
+def cache_directory(paper: dict[str, Any]) -> Path:
+    return FULLTEXT_CACHE_ROOT / _cache_channel(paper) / cache_key(paper)
 
 
 def _channel_pdf_slot(paper: dict[str, Any]) -> threading.BoundedSemaphore:
@@ -999,138 +998,6 @@ def _payload_files_valid(
     return True
 
 
-def _upgradeable_legacy_result(
-    paper: dict[str, Any],
-    payload: dict[str, Any],
-    *,
-    allowed_roots: list[Path],
-) -> dict[str, Any] | None:
-    channel = channel_for_paper(paper)
-    try:
-        schema_version = int(payload.get("schema_version") or 0)
-    except (TypeError, ValueError):
-        return None
-    cached_paper = payload.get("paper") if isinstance(payload.get("paper"), dict) else {}
-    if (
-        schema_version not in channel.legacy_fulltext_schemas
-        or payload.get("full_text_available") is not True
-        or not _cache_identity_matches(paper, cached_paper)
-    ):
-        return None
-    text_path = Path(clean(payload.get("text_path"))).expanduser()
-    if (
-        not text_path.is_file()
-        or not any(_is_within(text_path, root) for root in allowed_roots)
-    ):
-        return None
-    try:
-        text = text_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    accepted_attempt = next((
-        item
-        for group in (payload.get("attempts") or {}).values()
-        if isinstance(group, list)
-        for item in group
-        if isinstance(item, dict) and item.get("accepted") is True
-    ), {}) if isinstance(payload.get("attempts"), dict) else {}
-    accepted_urls = {
-        clean(accepted_attempt.get(name))
-        for name in ("requested_url", "url")
-        if clean(accepted_attempt.get(name))
-    }
-    current_candidate = next((
-        dict(candidate)
-        for candidate in channel.cached_pdf_candidates(paper)
-        if clean(candidate.get("url")) in accepted_urls
-    ), None)
-    if current_candidate is None:
-        return None
-    classified_attempt = {
-        **accepted_attempt,
-        **current_candidate,
-        "requested_url": clean(current_candidate.get("url")),
-        "accepted": True,
-        "legacy_locator_reclassified": True,
-    }
-    identity_ok, identity_audit = _identity_validation(paper, text, classified_attempt)
-    if not _body_ok(
-        text,
-        require_sections=clean(payload.get("text_kind")).lower() in {"html", "xml", "full_text_xml"},
-    ) or not identity_ok:
-        return None
-    pdf_value = clean(payload.get("pdf_path"))
-    if pdf_value:
-        pdf_path = Path(pdf_value).expanduser()
-        if (
-            not pdf_path.is_file()
-            or not any(_is_within(pdf_path, root) for root in allowed_roots)
-        ):
-            return None
-        try:
-            with pdf_path.open("rb") as handle:
-                if handle.read(4) != b"%PDF":
-                    return None
-        except OSError:
-            return None
-    upgraded_attempts = {"legacy_revalidation": [classified_attempt]}
-    if isinstance(payload.get("attempts"), dict):
-        for group, items in payload["attempts"].items():
-            if not isinstance(items, list):
-                continue
-            upgraded_attempts[group] = [
-                {
-                    **item,
-                    **({
-                        "accepted": False,
-                        "superseded_by_legacy_revalidation": True,
-                    } if item is accepted_attempt else {}),
-                }
-                if isinstance(item, dict) else item
-                for item in items
-            ]
-    return {
-        **payload,
-        "schema_version": channel.fulltext_schema,
-        "channel": channel.id,
-        "fulltext_cache_identity": channel.fulltext_identity(paper),
-        "identity": paper_identity(paper),
-        "paper": paper,
-        "identity_audit": identity_audit,
-        "attempts": upgraded_attempts,
-        "legacy_locator_classification": classified_attempt,
-        "upgraded_from_schema_version": schema_version,
-        "upgraded_at": now_iso(),
-    }
-
-
-def _upgrade_selected_legacy_cache(
-    paper: dict[str, Any],
-    directory: Path,
-) -> dict[str, Any] | None:
-    payload = read_json(directory / "acquisition.json", {})
-    if not isinstance(payload, dict):
-        return None
-    upgraded = _upgradeable_legacy_result(paper, payload, allowed_roots=[directory])
-    if upgraded is None:
-        return None
-    result = publish_cache(paper, directory, upgraded, _discover_existing=False)
-    destination = cache_directory(paper)
-    if directory.resolve(strict=False) != destination.resolve(strict=False) and directory.exists():
-        replaced_root = safe_write_target(
-            directory.parent / ".replaced" / directory.name
-        )
-        replaced_root.mkdir(parents=True, exist_ok=True)
-        replaced = replaced_root / f"{time.time_ns()}.legacy-schema"
-        try:
-            os.replace(directory, replaced)
-            result["legacy_cache_preserved_at"] = str(replaced)
-        except OSError:
-            result["legacy_cache_retained_at"] = str(directory)
-    result["cache_status"] = "hit_upgraded_schema"
-    return result
-
-
 def _cached_from_directory(paper: dict[str, Any], directory: Path) -> dict[str, Any] | None:
     channel = channel_for_paper(paper)
     channel_root = FULLTEXT_CACHE_ROOT / _cache_channel(paper)
@@ -1153,14 +1020,6 @@ def cached(paper: dict[str, Any]) -> dict[str, Any] | None:
     direct = _cached_from_directory(paper, cache_directory(paper))
     if direct:
         return direct
-    for schema_version in channel_for_paper(paper).legacy_fulltext_schemas:
-        for directory in dict.fromkeys((
-            cache_directory(paper, schema_version),
-            _legacy_cache_directory(paper, schema_version),
-        )):
-            upgraded = _upgrade_selected_legacy_cache(paper, directory)
-            if upgraded:
-                return upgraded
     for alias in _cache_aliases(paper):
         mapping = read_json(_alias_path(alias), {})
         cache_dir = Path(clean(mapping.get("cache_dir"))).expanduser() if isinstance(mapping, dict) else Path()
@@ -1172,8 +1031,6 @@ def cached(paper: dict[str, Any]) -> dict[str, Any] | None:
             and cache_dir.resolve(strict=False).parent == channel_root.resolve(strict=False)
         ):
             hit = _cached_from_directory(paper, cache_dir)
-            if hit is None:
-                hit = _upgrade_selected_legacy_cache(paper, cache_dir)
             if hit:
                 hit["cache_alias"] = alias
                 return hit
@@ -1300,23 +1157,6 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
             hit["index"] = index
             write_json(receipt_path, hit)
             return hit
-        if isinstance(prior, dict):
-            upgraded_prior = _upgradeable_legacy_result(
-                paper,
-                prior,
-                allowed_roots=[paper_dir],
-            )
-            if upgraded_prior is not None:
-                hit = publish_cache(
-                    paper,
-                    paper_dir,
-                    upgraded_prior,
-                    _discover_existing=False,
-                )
-                hit["index"] = index
-                hit["cache_status"] = "run_resume_upgraded_schema"
-                write_json(receipt_path, hit)
-                return hit
         paper_dir.mkdir(parents=True, exist_ok=True)
         try:
             with _channel_pdf_slot(paper):

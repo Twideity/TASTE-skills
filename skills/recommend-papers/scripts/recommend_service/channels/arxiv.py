@@ -132,13 +132,6 @@ def validate_day_cache(payload: dict[str, Any], spec: dict[str, Any]):
     return complete, {"invalid_records": invalid[:5], "duplicate_count": len(identities)-len(set(identities))}
 
 
-def upgrade_legacy_row(row: dict[str, Any]) -> dict[str, Any]:
-    identifiers = row.get("identifiers") if isinstance(row.get("identifiers"), dict) else {}
-    entry_url = clean(row.get("url"))
-    versioned = entry_url.split("/abs/", 1)[-1].rstrip("/") if "/abs/" in entry_url else clean(identifiers.get("arxiv_id"))
-    return {**row, "identifiers": {**identifiers, "arxiv_versioned_id": versioned}}
-
-
 CHANNEL = Channel(
     id=ID,
     kind=ID,
@@ -151,8 +144,6 @@ CHANNEL = Channel(
         cache_validator=validate_day_cache,
         cache_path=None,
         required_fields=REQUIRED_METADATA_FIELDS,
-        legacy_row_upgrader=upgrade_legacy_row,
-        legacy_schemas=(2, 3),
         partition_cache_path=day_cache_path,
         stage_path=page_stage_path,
     ),
@@ -167,7 +158,6 @@ CHANNEL = Channel(
     ),
     fulltext_cache=FullTextCachePolicy(
         schema=FULLTEXT_SCHEMA,
-        legacy_schemas=(),
         identity_builder=cache_identity,
         alias_builder=cache_aliases,
         matcher=cache_matches,

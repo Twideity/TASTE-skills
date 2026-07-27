@@ -25,7 +25,7 @@ import fitz
 from filelock import FileLock
 
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, finish, set_track, worker_count
-from .shared import metadata_authors, metadata_pdf
+from .shared import google_docs_viewer_pdf, google_docs_viewer_url, metadata_authors, metadata_pdf
 from ..http import bounded_request_policy, cooldown_remaining, get, post, receipt
 from ..storage import DATA_ROOT, METADATA_CACHE_ROOT, read_json, write_json
 
@@ -243,6 +243,30 @@ def _openalex_abstract(index: Any) -> str:
     return clean(" ".join(word for _, word in sorted(positions)))
 
 
+def _www_acm_pdf_front_text(content: bytes) -> str:
+    if not content.startswith(b"%PDF"):
+        return ""
+    document = fitz.open(stream=content, filetype="pdf")
+    try:
+        return "\n".join(page.get_text("text") for page in list(document)[:3])
+    finally:
+        document.close()
+
+
+def _www_acm_pdf_abstract(content: bytes) -> str:
+    text = _www_acm_pdf_front_text(content)
+    match = re.search(
+        r"\bAbstract\b\s*[:—-]?\s*(.{80,8000}?)(?=\n\s*(?:(?:\*|∗)?\s*Corresponding author|This work is licensed|1\.?\s+Introduction|Keywords|CCS Concepts|ACM Reference Format)\b)",
+        text,
+        re.I | re.S,
+    )
+    if not match:
+        return ""
+    abstract = re.sub(r"([A-Za-z])-\s+([a-z])", r"\1\2", match.group(1))
+    abstract = clean(abstract)
+    return abstract if abstract_is_real(abstract) else ""
+
+
 def _try_acm_pdf_abstract(row: dict[str, Any]) -> bool:
     identifiers = row.setdefault("identifiers", {})
     doi = clean(identifiers.get("doi"))
@@ -266,6 +290,114 @@ def _try_acm_pdf_abstract(row: dict[str, Any]) -> bool:
     except Exception as exc:
         attempts.append({"source": "acm_dl_pdf", "error": str(exc)[:300]})
     return False
+
+
+def _try_www_acm_viewer_pdf_abstract(row: dict[str, Any]) -> str:
+    doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+    if not doi.startswith("10.1145/") or abstract_is_real(row.get("abstract")):
+        return "skipped"
+    source = "acm_official_pdf_via_google_docs_viewer"
+    attempts = row.setdefault("metadata", {}).setdefault("indexed_enrichment", [])
+    official_pdf_url = f"https://dl.acm.org/doi/pdf/{doi}"
+    content, viewer_result = google_docs_viewer_pdf(official_pdf_url)
+    attempt = {"source": source, **viewer_result}
+    attempts.append(attempt)
+    if not content:
+        return "unresolved"
+    text = _www_acm_pdf_front_text(content)
+    expected_authors = _author_family_tokens(row.get("authors"))
+    observed_tokens = set(re.findall(r"[a-z][a-z'-]+", text[:12000].lower()))
+    if (
+        doi not in clean(text).lower()
+        or title_key(row.get("title")) not in title_key(text[:12000])
+        or not expected_authors
+        or not (expected_authors & observed_tokens)
+    ):
+        attempt["status"] = "identity_mismatch"
+        return "unresolved"
+    abstract = _www_acm_pdf_abstract(content)
+    if not abstract:
+        attempt["status"] = "invalid_or_missing_abstract"
+        return "unresolved"
+    row["abstract"] = abstract
+    row["pdf_url"] = official_pdf_url
+    row["metadata"]["pdf_url"] = google_docs_viewer_url(official_pdf_url)
+    row["metadata"]["abstract_source"] = source
+    attempt.update({
+        "status": "abstract_extracted",
+        "identity_gate": "exact_doi_title_and_author_overlap_in_official_pdf",
+    })
+    return "abstract_extracted"
+
+
+def _try_www_acm_translated_detail(row: dict[str, Any]) -> str:
+    doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+    if not doi.startswith("10.1145/") or abstract_is_real(row.get("abstract")):
+        return "skipped"
+    source = "acm_official_detail_via_google_translate"
+    attempts = row.setdefault("metadata", {}).setdefault("indexed_enrichment", [])
+    official_url = f"https://dl.acm.org/doi/{doi}"
+    translated_url = (
+        f"https://dl-acm-org.translate.goog/doi/{doi}"
+        "?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en"
+    )
+    try:
+        response = get(translated_url, timeout=60)
+        soup = BeautifulSoup(response.text, "html.parser")
+        base = soup.find("base", href=True)
+        base_url = clean(base.get("href") if base else "").rstrip("/")
+        page_title = clean(soup.title.get_text(" ", strip=True) if soup.title else "")
+        attempt = {"source": source, **receipt(response)}
+        attempts.append(attempt)
+        if (
+            response.status_code == 404
+            and base_url == official_url
+            and page_title.lower().startswith("acm error: 404")
+        ):
+            attempt["status"] = "official_not_found"
+            row["metadata"]["www_acm_detail_status"] = "official_not_found"
+            return "official_not_found"
+        if not response.ok or base_url != official_url:
+            attempt["status"] = "unresolved_response"
+            return "unresolved"
+        identifier = soup.find(
+            "meta",
+            attrs={
+                "name": re.compile(r"^dc\.Identifier$", re.I),
+                "scheme": re.compile(r"^doi$", re.I),
+            },
+        )
+        page_doi = clean(identifier.get("content") if identifier else "").lower()
+        title_node = soup.select_one("h1[property='name']")
+        page_title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+        page_authors = [
+            clean(node.get_text(" ", strip=True))
+            for node in soup.select("span[property='author'][typeof='Person'][role='listitem']")
+            if clean(node.get_text(" ", strip=True))
+        ]
+        expected_authors = _author_family_tokens(row.get("authors"))
+        if (
+            page_doi != doi
+            or title_key(page_title) != title_key(row.get("title"))
+            or not expected_authors
+            or not (expected_authors & _author_family_tokens(page_authors))
+        ):
+            attempt["status"] = "identity_mismatch"
+            return "unresolved"
+        abstract = _abstract_from_soup(soup)
+        if not abstract_is_real(abstract):
+            attempt["status"] = "invalid_or_missing_abstract"
+            return "unresolved"
+        row["abstract"] = abstract
+        row["metadata"]["abstract_source"] = source
+        attempt.update({
+            "status": "abstract_extracted",
+            "identity_gate": "exact_doi_title_and_author_overlap",
+        })
+        return "abstract_extracted"
+    except Exception as exc:
+        attempts.append({"source": source, "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
+        return "unresolved"
 
 
 def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True) -> dict[str, Any]:
@@ -529,6 +661,11 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
         current_title = title_key(row.get("title"))
         current_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
         saved_doi = clean((saved.get("identifiers") or {}).get("doi")).lower() if isinstance(saved, dict) else ""
+        saved_metadata = saved.get("metadata") if isinstance(saved, dict) and isinstance(saved.get("metadata"), dict) else {}
+        saved_official_not_found = (
+            venue_id == "www"
+            and saved_metadata.get("www_acm_detail_status") == "official_not_found"
+        )
         if (
             not isinstance(saved, dict)
             or payload.get("schema_version") != 2
@@ -540,13 +677,17 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
             or saved_doi != current_doi
             or clean(saved.get("venue")).lower() != clean(venue).lower()
             or clean(saved.get("year")) != str(year)
-            or not abstract_is_real(saved.get("abstract"))
+            or (
+                not abstract_is_real(saved.get("abstract"))
+                and not saved_official_not_found
+            )
         ):
             continue
         for key in ("abstract", "pdf_url"):
             if clean(saved.get(key)):
                 row[key] = saved[key]
-        saved_metadata = saved.get("metadata") if isinstance(saved.get("metadata"), dict) else {}
+        if saved_official_not_found:
+            row.setdefault("metadata", {})["www_acm_detail_status"] = "official_not_found"
         if saved_metadata.get("indexed_enrichment"):
             row.setdefault("metadata", {})["indexed_enrichment"] = saved_metadata["indexed_enrichment"]
         if saved_metadata.get("openaire_repository_urls"):
@@ -558,7 +699,11 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
 
 
 def _save_acm_checkpoint(venue_id: str, year: int, row: dict[str, Any]) -> None:
-    if not abstract_is_real(row.get("abstract")):
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    if not abstract_is_real(row.get("abstract")) and not (
+        venue_id == "www"
+        and metadata.get("www_acm_detail_status") == "official_not_found"
+    ):
         return
     write_json(_acm_checkpoint_path(venue_id, year, row), {
         "schema_version": 2,
@@ -622,11 +767,16 @@ def _batch_openalex_enrich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-def _batch_semantic_scholar_enrich(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _batch_semantic_scholar_enrich(
+    rows: list[dict[str, Any]],
+    *,
+    max_wait_seconds: float = 15.0,
+    accept_exact_doi_title_variants: bool = False,
+) -> list[dict[str, Any]]:
     # Anonymous S2 commonly asks for a short pause. Let the bounded request
     # governor honor a small active cooldown instead of turning it into a
     # false permanent abstract gap; defer only genuinely long waits.
-    if cooldown_remaining("semantic_scholar") > 15:
+    if cooldown_remaining("semantic_scholar") > max_wait_seconds:
         return rows
     by_doi = {
         clean((row.get("identifiers") or {}).get("doi")).lower(): row
@@ -637,7 +787,11 @@ def _batch_semantic_scholar_enrich(rows: list[dict[str, Any]]) -> list[dict[str,
     for offset in range(0, len(dois), 500):
         chunk = dois[offset:offset + 500]
         try:
-            with bounded_request_policy(max_attempts=2, max_wait_seconds=15.0):
+            with bounded_request_policy(
+                max_attempts=2,
+                max_wait_seconds=max_wait_seconds,
+                wall_timeout_seconds=max(30.0, max_wait_seconds + 15.0),
+            ):
                 response = post(
                     "https://api.semanticscholar.org/graph/v1/paper/batch",
                     params={"fields": "title,abstract,openAccessPdf,externalIds"},
@@ -653,7 +807,14 @@ def _batch_semantic_scholar_enrich(rows: list[dict[str, Any]]) -> list[dict[str,
                 external = item.get("externalIds") if isinstance(item.get("externalIds"), dict) else {}
                 doi = clean(external.get("DOI")).lower()
                 row = by_doi.get(doi)
-                if not row or title_key(item.get("title")) != title_key(row.get("title")):
+                if not row or (
+                    title_key(item.get("title")) != title_key(row.get("title"))
+                    and not (
+                        accept_exact_doi_title_variants
+                        and doi
+                        and doi == clean((row.get("identifiers") or {}).get("doi")).lower()
+                    )
+                ):
                     continue
                 if abstract_is_real(item.get("abstract")):
                     row["abstract"] = clean(item.get("abstract"))
@@ -1235,10 +1396,16 @@ def _www_title_page(
     non_paper_candidates: list[str] = []
     for node in candidates:
         anchor = node.find("a", href=True)
+        author_node = node.select_one(".paper-authors")
         title_node = node.select_one(".title, .paper-title, h3, h4") or anchor
+        title_from_container = title_node is None
         title = clean(title_node.get_text(" ", strip=True) if title_node else node.get_text(" ", strip=True))
+        author_text = clean(author_node.get_text(" ", strip=True) if author_node else "")
+        if title_from_container and author_text and title.endswith(author_text):
+            title = title[:-len(author_text)].rstrip(" —–-")
         title = re.sub(r"^\s*(?:\([^)]*\)|\[[^]]*\]|[a-z]{1,5}\d{2,})\s*", "", title, flags=re.I)
-        title = re.split(r"\s+(?:—|–|--)\s+", title, maxsplit=1)[0]
+        if title_from_container and not author_text:
+            title = re.split(r"\s+(?:—|–|--)\s+", title, maxsplit=1)[0]
         title = re.sub(r"^(?:research|applied|paper)\s*[:#-]?\s*", "", title, flags=re.I)
         locator = clean(
             (anchor.get("data-acm") or anchor.get("href")) if anchor else ""
@@ -1269,7 +1436,6 @@ def _www_title_page(
                 set_track(existing, track, source="www_official_research_track")
             parsed_candidates.add(identity)
             continue
-        author_node = node.select_one(".paper-authors")
         authors = [
             clean(value)
             for value in re.split(
@@ -1379,6 +1545,40 @@ def _official_www_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict
         ],
         _www_title_page,
     )
+    final_short_rows, final_short_receipts = _official_title_pages(
+        year,
+        [f"https://www{year}.thewebconf.org/accepted/short-papers.html"],
+        _www_title_page,
+        retain_route_errors=True,
+    )
+    if final_short_rows:
+        final_short_titles = {title_key(row.get("title")) for row in final_short_rows}
+        for row in rows:
+            if clean(row.get("track")) == "Short Papers":
+                row.setdefault("metadata", {})["www_final_short_title_present"] = (
+                    title_key(row.get("title")) in final_short_titles
+                )
+        final_short_receipts[-1].update({
+            "membership_evidence": "www_final_accepted_short_papers_page",
+            "membership_title_count": len(final_short_titles),
+        })
+    final_workshop_rows, final_workshop_receipts = _official_title_pages(
+        year,
+        [f"https://www{year}.thewebconf.org/accepted/workshop-papers.html"],
+        _www_title_page,
+        retain_route_errors=True,
+    )
+    if final_workshop_rows:
+        final_workshop_titles = {title_key(row.get("title")) for row in final_workshop_rows}
+        for row in rows:
+            if clean(row.get("track")) == "Workshop":
+                row.setdefault("metadata", {})["www_final_workshop_title_present"] = (
+                    title_key(row.get("title")) in final_workshop_titles
+                )
+        final_workshop_receipts[-1].update({
+            "membership_evidence": "www_final_accepted_workshop_page",
+            "membership_title_count": len(final_workshop_titles),
+        })
     candidate_identities = {
         clean(identity)
         for item in receipts
@@ -1414,7 +1614,7 @@ def _official_www_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict
         raise IncompleteCatalogError(
             f"WWW {year} award-session papers could not be bound to their scientific research track"
         )
-    return rows, receipts
+    return rows, [*receipts, *final_short_receipts, *final_workshop_receipts]
 
 
 def _official_sigir_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1787,12 +1987,19 @@ def fetch_acm_venue(
             f"{venue} {year} has no structured official catalog evidence"
         )
     discovered_count = len(rows)
+    preliminary_candidate_count = discovered_count
+    www_detail_stats: dict[str, int] | None = None
+    www_publication_exclusions: list[dict[str, str]] = []
     restored_checkpoints = _restore_acm_checkpoints(venue_id, venue, year, rows)
     _batch_local_arxiv_enrich(rows)
     # TASTE permits indexed abstract enrichment for ACM venues, but never accepts
     # the DBLP title seed by itself as a verified cache.
     _batch_openalex_enrich(rows)
-    _batch_semantic_scholar_enrich(rows)
+    _batch_semantic_scholar_enrich(
+        rows,
+        max_wait_seconds=45.0 if venue_id == "www" else 15.0,
+        accept_exact_doi_title_variants=venue_id == "www",
+    )
     _batch_openaire_enrich(rows)
     chatpaper_stats = _chatpaper_enrich(rows, venue_id, venue, year)
     # ChatPaper venue pages resolve many current-year ACM titles in a handful
@@ -1839,6 +2046,84 @@ def fetch_acm_venue(
             arxiv_attempts += max(0, after - before_by_title[title_key(row.get("title"))])
             _save_acm_checkpoint(venue_id, year, row)
             _write_acm_progress(venue_id, year, rows, "indexed_fallback_enrichment")
+    if venue_id == "www":
+        missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
+        www_detail_stats = {
+            "viewer_attempted": len(missing_rows),
+            "viewer_abstracts_filled": 0,
+            "translated_detail_attempted": 0,
+            "translated_detail_abstracts_filled": 0,
+            "official_not_found": 0,
+        }
+        with ThreadPoolExecutor(max_workers=max(1, min(2, len(missing_rows)))) as pool:
+            futures = {pool.submit(_try_www_acm_viewer_pdf_abstract, row): row for row in missing_rows}
+            for future in as_completed(futures):
+                row = futures[future]
+                if future.result() == "abstract_extracted":
+                    www_detail_stats["viewer_abstracts_filled"] += 1
+                _save_acm_checkpoint(venue_id, year, row)
+                _write_acm_progress(venue_id, year, rows, "www_acm_official_pdf_enrichment")
+        missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
+        www_detail_stats["translated_detail_attempted"] = len(missing_rows)
+        outcomes: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=max(1, min(2, len(missing_rows)))) as pool:
+            futures = {pool.submit(_try_www_acm_translated_detail, row): row for row in missing_rows}
+            for future in as_completed(futures):
+                row = futures[future]
+                outcome = future.result()
+                outcomes[title_key(row.get("title"))] = outcome
+                if outcome == "abstract_extracted":
+                    www_detail_stats["translated_detail_abstracts_filled"] += 1
+                elif outcome == "official_not_found":
+                    www_detail_stats["official_not_found"] += 1
+                _save_acm_checkpoint(venue_id, year, row)
+                _write_acm_progress(venue_id, year, rows, "www_acm_official_detail_enrichment")
+        excluded_keys = {
+            title_key(row.get("title"))
+            for row in rows
+            if (
+                outcomes.get(title_key(row.get("title"))) == "official_not_found"
+                or row.get("metadata", {}).get("www_acm_detail_status") == "official_not_found"
+            )
+            and (
+                (
+                    clean(row.get("track")) == "Workshop"
+                    and row.get("metadata", {}).get("www_final_workshop_title_present") is False
+                )
+                or (
+                    clean(row.get("track")) == "Short Papers"
+                    and row.get("metadata", {}).get("www_final_short_title_present") is False
+                )
+            )
+        }
+        if excluded_keys:
+            for row in rows:
+                if title_key(row.get("title")) in excluded_keys:
+                    www_publication_exclusions.append({
+                        "title": clean(row.get("title")),
+                        "doi": clean((row.get("identifiers") or {}).get("doi")),
+                        "reason": "absent_from_final_track_list_and_acm_detail_404",
+                    })
+            rows = [row for row in rows if title_key(row.get("title")) not in excluded_keys]
+            official_rows = [
+                row for row in official_rows
+                if title_key(row.get("title")) not in excluded_keys
+            ]
+            discovered_count = len(rows)
+            completion_evidence.update({
+                "observed_count": discovered_count,
+                "source_candidate_count": discovered_count,
+                "source_candidate_count_kind": "final_published_paper_identity",
+                "preliminary_program_candidate_count": preliminary_candidate_count,
+                "nonpublished_program_exclusion_count": len(excluded_keys),
+            })
+        for row in rows:
+            doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+            if not doi.startswith("10.1145/"):
+                continue
+            official_pdf_url = f"https://dl.acm.org/doi/pdf/{doi}"
+            row["pdf_url"] = clean(row.get("pdf_url")) or official_pdf_url
+            row.setdefault("metadata", {})["pdf_url"] = google_docs_viewer_url(official_pdf_url)
     proof = final_proof
     result_rows, details = _finish_rows(
         spec,
@@ -1858,6 +2143,11 @@ def fetch_acm_venue(
         "remote_arxiv_fallback_attempts": arxiv_attempts,
         "remote_arxiv_fallback_coverage": "all_remaining_rows",
     })
+    if www_detail_stats is not None:
+        details.update({
+            "www_acm_official_detail_enrichment": www_detail_stats,
+            "www_nonpublished_program_exclusions": www_publication_exclusions,
+        })
     stage_dir = _acm_stage_dir(venue_id, year)
     if stage_dir.is_dir():
         shutil.rmtree(stage_dir)

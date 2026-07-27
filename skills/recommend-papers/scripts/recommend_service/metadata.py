@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import html
-import hashlib
 import json
-import os
 import shutil
 import re
 import xml.etree.ElementTree as ET
@@ -26,7 +24,6 @@ from .channels.runtime import (
     abstract_is_real,
     assert_required_metadata,
     clean_abstract,
-    required_metadata_audit,
 )
 
 
@@ -216,43 +213,6 @@ def _preprint_shard_valid(
     return valid
 
 
-def _upgrade_selected_legacy_preprint_shard(
-    payload: Any,
-    *,
-    source: str,
-    day: str,
-    category: str | None = None,
-) -> dict[str, Any] | None:
-    channel = channel_for_spec({"type": source})
-    if not isinstance(payload, dict) or payload.get("schema_version") not in channel.legacy_metadata_schemas:
-        return None
-    legacy_schema = int(payload.get("schema_version") or 0)
-    rows = payload.get("papers")
-    if not isinstance(rows, list):
-        return None
-    normalized = []
-    for row in rows:
-        if not isinstance(row, dict):
-            return None
-        candidate = channel.upgrade_legacy_metadata_row(row)
-        normalized.append(normalize(candidate, source))
-    upgraded = {
-        **payload,
-        "schema_version": channel.metadata_schema,
-        "papers": normalized,
-        "upgraded_from_schema_version": legacy_schema,
-        "upgraded_at": now_iso(),
-    }
-    if not _preprint_shard_valid(
-        upgraded,
-        source=source,
-        day=day,
-        category=category,
-    ):
-        return None
-    return upgraded
-
-
 def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     search_query = f"cat:{category} AND submittedDate:[{start_date.replace('-', '')}0000 TO {end_date.replace('-', '')}2359]"
     rows: list[dict[str, Any]] = []
@@ -362,16 +322,6 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
         for day in days:
             cache_path = _arxiv_day_cache_path(category, day)
             payload = read_json(cache_path, {})
-            if policy != "refresh":
-                upgraded = _upgrade_selected_legacy_preprint_shard(
-                    payload,
-                    source="arxiv",
-                    day=day,
-                    category=category,
-                )
-                if upgraded is not None:
-                    write_json(cache_path, upgraded)
-                    payload = upgraded
             usable = (
                 day < today
                 and _preprint_shard_valid(payload, source="arxiv", day=day, category=category)
@@ -469,6 +419,7 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
     provisional_days = [day for day in days if day >= today]
     return deduplicated, {
         "status": "provisional" if provisional_days else "complete",
+        "cache_status": "hit" if all(item.get("cache_status") == "hit" for item in category_receipts) else "refreshed",
         "cache_layout": "metadata/arxiv/<category>/<YYYY-MM-DD>.json",
         "categories": categories,
         "start_date": start_date,
@@ -596,15 +547,6 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
     for day in days:
         cache_path = _biorxiv_day_cache_path(day)
         payload = read_json(cache_path, {})
-        if policy != "refresh":
-            upgraded = _upgrade_selected_legacy_preprint_shard(
-                payload,
-                source="biorxiv",
-                day=day,
-            )
-            if upgraded is not None:
-                write_json(cache_path, upgraded)
-                payload = upgraded
         proven = (
             _preprint_shard_valid(payload, source="biorxiv", day=day)
             and payload.get("complete") is True
@@ -845,90 +787,6 @@ def _source_cache_path(spec: dict[str, Any], cache_key: str) -> Path:
     return METADATA_CACHE_ROOT / kind / f"{start}_{end}_{cache_key[:12]}.json"
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _move_preserving(path: Path, destination: Path) -> dict[str, Any]:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    source_hash = _file_sha256(path)
-    final = destination
-    if final.exists():
-        if os.path.samefile(path, final):
-            return {"source": str(path), "destination": str(final), "sha256": source_hash, "action": "already_canonical"}
-        if _file_sha256(final) == source_hash:
-            path.unlink()
-            return {"source": str(path), "destination": str(final), "sha256": source_hash, "action": "deduplicated"}
-        final = destination.with_name(f"{destination.stem}.{source_hash[:12]}{destination.suffix}")
-    shutil.move(str(path), str(final))
-    return {"source": str(path), "destination": str(final), "sha256": source_hash, "action": "moved"}
-
-
-def _upgrade_selected_legacy_conference_cache(
-    channel: Any,
-    payload: Any,
-    spec: dict[str, Any],
-) -> dict[str, Any] | None:
-    if not isinstance(payload, dict):
-        return None
-    try:
-        legacy_schema = int(payload.get("schema_version") or 0)
-    except (TypeError, ValueError):
-        return None
-    if legacy_schema not in channel.legacy_metadata_schemas:
-        return None
-    rows = payload.get("papers")
-    if not isinstance(rows, list) or not rows:
-        return None
-    normalized = [normalize(row, "venue") for row in rows if isinstance(row, dict)]
-    if len(normalized) != len(rows):
-        return None
-    years = [int(value) for value in spec.get("years") or []]
-    if len(years) != 1:
-        return None
-    original_digest = hashlib.sha256(
-        json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    source_receipt = dict(payload.get("receipt") or {})
-    source_receipt.pop("minimum_catalog_records", None)
-    source_receipt.update({
-        "channel": channel.id,
-        "requested_years": years,
-        "effective_years": years,
-        "year_fallback": False,
-        "year_fallback_reason": "",
-        "required_metadata_audit": required_metadata_audit(
-            normalized,
-            channel.required_metadata_fields,
-        ),
-        "cache_upgrade": {
-            "from_schema_version": legacy_schema,
-            "source_sha256": original_digest,
-            "validated_at": now_iso(),
-        },
-    })
-    upgraded = {
-        **payload,
-        "schema_version": channel.metadata_schema,
-        "channel": channel.id,
-        "cache_key": stable_hash(spec),
-        "source": spec,
-        "papers": normalized,
-        "receipt": source_receipt,
-        "upgraded_from_schema_version": legacy_schema,
-        "upgraded_at": now_iso(),
-    }
-    complete, audit = channel.validate_cache(upgraded, spec)
-    if not complete:
-        return None
-    source_receipt["metadata_audit"] = audit
-    return upgraded
-
-
 def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     kind = clean(spec.get("type")).lower()
     if kind not in SUPPORTED_SOURCE_TYPES:
@@ -958,19 +816,8 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
         }
         candidate_key = stable_hash(candidate_spec)
         candidate_path = channel.metadata_cache_path(candidate_spec)
-        legacy_path = METADATA_CACHE_ROOT / f"{candidate_key}.json"
-        if policy != "refresh" and not candidate_path.exists() and legacy_path.is_file():
-            _move_preserving(legacy_path, candidate_path)
         if policy in {"reuse", "only"}:
             candidate_payload = read_json(candidate_path, {})
-            upgraded = _upgrade_selected_legacy_conference_cache(
-                channel,
-                candidate_payload,
-                candidate_spec,
-            )
-            if upgraded is not None:
-                write_json(candidate_path, upgraded)
-                candidate_payload = upgraded
             usable = (
                 isinstance(candidate_payload, dict)
                 and bool(candidate_payload.get("papers"))
@@ -989,7 +836,7 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
         if policy == "only":
             raise FileNotFoundError(f"No usable metadata cache for source {candidate_key}")
         selected_cache.clear()
-        return channel.metadata_fetcher(runtime_spec)
+        return channel.metadata.fetcher(runtime_spec)
 
     papers, source_receipt = channel.fetch_metadata(spec, fetch_exact=fetch_exact)
     if kind == "venue" and source_receipt.get("complete_catalog") is not True:

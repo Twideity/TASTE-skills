@@ -4,7 +4,7 @@ from .base import CONFERENCE_METADATA_FIELDS
 from .fulltext_common import identity_validator
 from .registration import conference_channel
 from .runtime import clean
-from .shared import explicit_pdf
+from .shared import explicit_pdf, google_docs_viewer_url
 from .acm_shared import fetch_acm_venue, www_official_catalog
 ID="www"; SOURCE="ACM Digital Library"
 FULLTEXT_IDENTIFIERS=("doi",); FULLTEXT_HOSTS=("dl.acm.org",)
@@ -21,17 +21,22 @@ def fetch_metadata(spec):
     )
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"www_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; doi=clean(ids.get("doi"))
-    if doi.startswith("10.1145/"):rows.insert(0,{"url":f"https://dl.acm.org/doi/pdf/{doi}","kind":"www_acm_pdf","official_source":SOURCE})
+    if doi.startswith("10.1145/"):
+        official_pdf=f"https://dl.acm.org/doi/pdf/{doi}"; viewer_url=google_docs_viewer_url(official_pdf)
+        for row in rows:
+            if row["url"]==viewer_url:
+                row.update({"kind":"www_metadata_pdf","identity_evidence":{"type":"metadata_locator"},"viewer_source_pdf_url":official_pdf})
+        rows.insert(0,{"url":official_pdf,"kind":"www_acm_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
-    metadata_schema=4,metadata_workers=1,pdf_workers=2,
+    metadata_schema=4,metadata_workers=8,pdf_workers=2,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("thewebconf.org",),venue_tokens=("the web conference","webconf"),
     completion_evidence_kinds=("official_title_pool",),
 )

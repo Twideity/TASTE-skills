@@ -157,6 +157,6 @@ CHANNEL=conference_channel(
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,
     official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("proceedings.mlr.press","pmlr.press","icml.cc"),venue_tokens=("icml",),
 )

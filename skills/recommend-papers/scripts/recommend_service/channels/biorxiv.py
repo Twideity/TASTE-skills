@@ -137,15 +137,6 @@ def validate_day_cache(payload: dict[str, Any], spec: dict[str, Any]):
     return complete, {"invalid_records": invalid[:5], "duplicate_count": len(identities)-len(set(identities)), "server_total_ok": server_total_ok}
 
 
-def upgrade_legacy_row(row: dict[str, Any]) -> dict[str, Any]:
-    authors = row.get("authors")
-    if isinstance(authors, list):
-        normalized = [clean(item) for item in authors if clean(item)]
-    else:
-        normalized = [clean(item) for item in re.split(r"\s*;\s*", clean(authors)) if clean(item)]
-    return {**row, "authors": normalized}
-
-
 CHANNEL = Channel(
     id=ID,
     kind=ID,
@@ -158,8 +149,6 @@ CHANNEL = Channel(
         cache_validator=validate_day_cache,
         cache_path=None,
         required_fields=REQUIRED_METADATA_FIELDS,
-        legacy_row_upgrader=upgrade_legacy_row,
-        legacy_schemas=(2,),
         partition_cache_path=day_cache_path,
         stage_path=page_stage_path,
     ),
@@ -174,7 +163,6 @@ CHANNEL = Channel(
     ),
     fulltext_cache=FullTextCachePolicy(
         schema=FULLTEXT_SCHEMA,
-        legacy_schemas=(),
         identity_builder=cache_identity,
         alias_builder=cache_aliases,
         matcher=cache_matches,

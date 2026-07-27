@@ -4,7 +4,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
-from .base import CONFERENCE_METADATA_FIELDS
+from .base import CONFERENCE_METADATA_FIELDS, annual_metadata_cache_path
 from .fulltext_common import identity_validator
 from .registration import conference_channel
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, clean, set_track
@@ -18,6 +18,7 @@ REQUIRED_METADATA_FIELDS=(*CONFERENCE_METADATA_FIELDS,)
 FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openaire_repository","openalex_doi","unpaywall_doi","semantic_scholar_title","hal_title","arxiv_title")
 FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,required_official_identifiers=("doi",),fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 TRACK_LABELS={"rtp":"Research","ads":"Applied Data Science","dtb":"Datasets and Benchmarks","ais":"AI for Sciences","bsi":"Blue Sky Ideas"}
+_ANNUAL_CACHE_PATH=annual_metadata_cache_path(ID)
 WORDPRESS_TRACK_LABELS={
     "research track papers":"Research",
     "applied data science ads track papers":"Applied Data Science",
@@ -32,6 +33,10 @@ def _authors(value: Any) -> list[str]:
         name=re.sub(r"\s+\(.*\)\s*$","",clean(part)).strip()
         if name: authors.append(name)
     return authors
+
+def metadata_cache_path(spec: dict[str,Any]):
+    path=_ANNUAL_CACHE_PATH(spec)
+    return path.with_name(f"{path.stem}-latest-usable{path.suffix}") if spec.get("latest_usable_year") is True else path
 
 def _wordpress_catalog(year: int, prior_receipts: list[dict[str,Any]]):
     root_url=f"https://kdd.org/kdd{year}/"
@@ -92,7 +97,7 @@ def _wordpress_catalog(year: int, prior_receipts: list[dict[str,Any]]):
     receipts[-1].update({"catalog_union_unique_candidate_count":len(seen),"catalog_union_parsed_count":len(rows),"catalog_track_page_count":len(track_pages),"catalog_track_counts":page_counts})
     return rows,receipts
 
-def _official_catalog(year: int):
+def _official_catalog(year: int, *, latest_usable_cycle: bool = False):
     if year==2025:return _wordpress_catalog(year,[])
     url=f"https://kdd{year}.kdd.org/papers/"
     response=get(url,timeout=120,headers={"User-Agent":"Mozilla/5.0 (compatible; TASTE-Recommend-Papers/1.0)"})
@@ -108,6 +113,9 @@ def _official_catalog(year: int):
             raise IncompleteCatalogError(f"KDD {year} official paper array is not a list: {match.group(1)}")
         arrays.append((match.group(1),values))
     if not arrays:return _wordpress_catalog(year,[request_receipt])
+    available_arrays=[name for name,_values in arrays]
+    if latest_usable_cycle:
+        arrays=[min(arrays,key=lambda item:int(re.search(r"\d+",item[0]).group(0)))]
     rows=[]; seen=set(); withdrawn=0; raw_count=0
     for cycle,values in arrays:
         raw_count+=len(values)
@@ -131,16 +139,27 @@ def _official_catalog(year: int):
             row={"title":title,"abstract":"","authors":authors,"published":"","year":year,"url":detail_url,"pdf_url":f"https://dl.acm.org/doi/pdf/{doi}","venue":"KDD","categories":[track],"identifiers":{"doi":doi},"metadata":{"official_papers_source":url,"acceptance_cycle":cycle,"track_code":track_code}}
             set_track(row,track,source="kdd_official_catalog_track")
             rows.append(row)
-    request_receipt.update({"catalog_candidate_count":raw_count,"catalog_unique_candidate_count":len(rows),"catalog_union_unique_candidate_count":len(rows),"catalog_withdrawn_count":withdrawn,"catalog_duplicate_count":raw_count-withdrawn-len(rows),"catalog_parsed_count":len(rows),"catalog_arrays":[name for name,_values in arrays]})
+    request_receipt.update({"catalog_candidate_count":raw_count,"catalog_unique_candidate_count":len(rows),"catalog_union_unique_candidate_count":len(rows),"catalog_withdrawn_count":withdrawn,"catalog_duplicate_count":raw_count-withdrawn-len(rows),"catalog_parsed_count":len(rows),"catalog_available_arrays":available_arrays,"catalog_arrays":[name for name,_values in arrays]})
     return rows,[request_receipt]
 
 def fetch_metadata(spec):
     owned=dict(spec,venue_id=ID)
-    return fetch_acm_venue(
+    latest_usable_cycle=spec.get("latest_usable_year") is True
+    rows,details=fetch_acm_venue(
         owned,venue_name="KDD",dblp_template="https://dblp.org/db/conf/kdd/kdd{year}.xml",
-        count_unique_official_candidates=True,official_catalog_fetcher=_official_catalog,
+        count_unique_official_candidates=True,
+        official_catalog_fetcher=lambda year:_official_catalog(year,latest_usable_cycle=latest_usable_cycle),
         official_route_count=1,official_candidate_count_field="catalog_union_unique_candidate_count",
+        final_proof=(
+            "official_acceptance_cycle_exhausted_with_exact_identity_abstract_enrichment"
+            if latest_usable_cycle else
+            "official_accepted_pool_merged_with_dblp_and_taste_indexed_abstract_enrichment"
+        ),
     )
+    if latest_usable_cycle:
+        selected_cycles=sorted({clean((row.get("metadata") or {}).get("acceptance_cycle")) for row in rows})
+        details["catalog_scope"]={"kind":"official_acceptance_cycle","selected_cycles":selected_cycles,"all_tracks_in_scope":True}
+    return rows,details
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"kdd_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; doi=clean(ids.get("doi"))
     if doi.startswith("10.1145/"):rows.insert(0,{"url":f"https://dl.acm.org/doi/pdf/{doi}","kind":"kdd_acm_pdf","official_source":SOURCE})
@@ -153,7 +172,8 @@ CHANNEL=conference_channel(
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("kdd.org",),venue_tokens=("sigkdd",),
     completion_evidence_kinds=("official_title_pool",),
+    metadata_cache_path=metadata_cache_path,
 )

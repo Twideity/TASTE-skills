@@ -54,13 +54,13 @@ def fetch_metadata(spec):
         raise AuthoritativeEmptyCatalog(f"ECCV official {year} papers directory is published but empty")
     checkpointed_details(spec,rows,adapter="eccv_virtual",enrich=_detail,workers=worker_count(spec,16))
     return finish(spec,rows,adapter="eccv_virtual",requests=[receipt(r)],proof="official_ecva_index_exhausted_and_all_details_enriched",discovered_count=len(candidate_urls))
-def cached_pdf_candidates(paper:dict[str,Any]):
+def _static_pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"eccv_ecva_pdf",SOURCE)
     for year,pid,page_year in re.findall(r"ecva\.net/papers/eccv_(\d{4})/papers_ECCV/html/(\d+)_ECCV_(\d{4})_paper\.php",values_blob(paper),re.I):
         if year==page_year:rows.append({"url":f"https://www.ecva.net/papers/eccv_{year}/papers_ECCV/papers/{int(pid):05d}.pdf","kind":"eccv_ecva_pdf","official_source":SOURCE})
     return list({r["url"]:r for r in rows}.values())
 def pdf_candidates(paper:dict[str,Any]):
-    rows=cached_pdf_candidates(paper)
+    rows=_static_pdf_candidates(paper)
     for page_url in (clean(paper.get("url")), clean((paper.get("metadata") or {}).get("url") if isinstance(paper.get("metadata"),dict) else "")):
         if "eccv.ecva.net/virtual/" not in page_url.lower():continue
         try:
@@ -76,12 +76,11 @@ CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
     metadata_schema=4,metadata_workers=16,pdf_workers=4,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
-    cached_pdf_builder=cached_pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("ecva.net",),accepted_adapters=("eccv_virtual",),
-    edition_year_parity=0,legacy_metadata_schemas=(2,),
+    edition_year_parity=0,
 )

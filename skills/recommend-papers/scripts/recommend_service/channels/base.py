@@ -12,7 +12,6 @@ MetadataFetcher = Callable[[dict[str, Any]], tuple[list[dict[str, Any]], dict[st
 MetadataCacheValidator = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, dict[str, Any]]]
 MetadataCachePathBuilder = Callable[[dict[str, Any]], Path]
 MetadataPartitionPathBuilder = Callable[..., Path]
-LegacyMetadataRowUpgrader = Callable[[dict[str, Any]], dict[str, Any]]
 PaperMatcher = Callable[[dict[str, Any]], bool]
 FullTextCandidateBuilder = Callable[[dict[str, Any]], list[dict[str, Any]]]
 FullTextIdentityValidator = Callable[
@@ -50,8 +49,6 @@ class MetadataPolicy:
     cache_validator: MetadataCacheValidator
     cache_path: MetadataCachePathBuilder | None
     required_fields: tuple[str, ...]
-    legacy_row_upgrader: LegacyMetadataRowUpgrader
-    legacy_schemas: tuple[int, ...] = ()
     edition_year_parity: int | None = None
     year_lookback: int = 3
     partition_cache_path: MetadataPartitionPathBuilder | None = None
@@ -67,13 +64,11 @@ class FullTextPolicy:
     official_candidate_kinds: tuple[str, ...]
     fallback_routes: tuple[str, ...]
     allow_pmc_xml: bool
-    cached_candidates: FullTextCandidateBuilder | None = None
 
 
 @dataclass(frozen=True)
 class FullTextCachePolicy:
     schema: int
-    legacy_schemas: tuple[int, ...]
     identity_builder: FullTextIdentityBuilder
     alias_builder: FullTextAliasBuilder
     matcher: FullTextCacheMatcher
@@ -113,16 +108,8 @@ class Channel:
         return self.metadata.required_fields
 
     @property
-    def legacy_metadata_schemas(self) -> tuple[int, ...]:
-        return self.metadata.legacy_schemas
-
-    @property
     def fulltext_schema(self) -> int:
         return self.fulltext_cache.schema
-
-    @property
-    def legacy_fulltext_schemas(self) -> tuple[int, ...]:
-        return self.fulltext_cache.legacy_schemas
 
     def metadata_cache_path(self, spec: dict[str, Any]) -> Path:
         if self.metadata.cache_path is None:
@@ -153,12 +140,6 @@ class Channel:
                 "reason": "cache_contract_error",
                 "error_type": type(exc).__name__,
             }
-
-    def upgrade_legacy_metadata_row(self, row: dict[str, Any]) -> dict[str, Any]:
-        upgraded = self.metadata.legacy_row_upgrader(dict(row))
-        if not isinstance(upgraded, dict):
-            raise ValueError(f"{self.id} legacy metadata upgrader returned a non-object")
-        return upgraded
 
     def fetch_metadata(
         self,
@@ -253,10 +234,6 @@ class Channel:
 
     def pdf_candidates(self, paper: dict[str, Any]) -> list[dict[str, Any]]:
         return self.fulltext.candidates(paper)
-
-    def cached_pdf_candidates(self, paper: dict[str, Any]) -> list[dict[str, Any]]:
-        builder = self.fulltext.cached_candidates or self.fulltext.candidates
-        return builder(paper)
 
     def allows_fulltext_fallback(self, route: str) -> bool:
         return route in self.fulltext.fallback_routes

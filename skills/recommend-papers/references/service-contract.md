@@ -79,7 +79,7 @@ Wait for the command's final exit and receipt. Inspect every selected source rec
 
 Treat the normalized plan as frozen after metadata acquisition. If its scope or ranking objective changes, create a child run or rerun metadata with a new run instead of editing downstream artifacts against a stale plan.
 
-The backend may reuse only a cache that passes the same current channel validation. `reuse` permits valid fresh cache reuse, `refresh` fetches selected sources again, and `only` forbids network access. A cache miss or validation failure under `only` blocks the source.
+The backend may reuse only a current-schema metadata cache that passes the same current channel validation. Older, malformed, or mismatched metadata caches are misses and normal commands never rewrite them. `reuse` permits valid fresh cache reuse, `refresh` fetches selected sources again, and `only` forbids network access. A cache miss or validation failure under `only` blocks the source.
 
 ## Metadata scoring and shortlist
 
@@ -117,7 +117,7 @@ Run:
 <python-prefix> <service> fulltext --run-dir <run-dir> [--workers N]
 ```
 
-The backend first tries the owning channel's official locators, then only the fallback routes explicitly declared by that channel. Shared minimum-length/title/author checks are a baseline; HTML/XML additionally requires TASTE's paper-body signal, while a channel-validated PDF need not contain conventional section headings. The owning channel separately validates its channel-namespaced official candidate kind, host/path, available stable locators, versions, and structured fallback evidence before publishing a channel-namespaced cache entry. A selected legacy conference cache is upgraded only when its accepted URL exactly matches a locally reconstructed current candidate from that same channel and the local files pass the current contracts; there is no bulk migration or inferred legacy fallback. Treat cooldown, challenge, and rate-limit outcomes as temporary gaps rather than permanent absence. PDF is preferred but not guaranteed to exist publicly. Use only items with `full_text_available: true` for reading and final evidence, and report every remaining gap.
+The backend first tries the owning channel's official locators, then only the fallback routes explicitly declared by that channel. Shared minimum-length/title/author checks are a baseline; HTML/XML additionally requires TASTE's paper-body signal, while a channel-validated PDF need not contain conventional section headings. The owning channel separately validates its channel-namespaced official candidate kind, host/path, available stable locators, versions, and structured fallback evidence before publishing a channel-namespaced cache entry. Reuse only current-schema entries that pass the same body, identity, path, and hash contracts; treat every older, malformed, or mismatched entry as a cache miss and never rewrite it during a normal command. Treat cooldown, challenge, and rate-limit outcomes as temporary gaps rather than permanent absence. PDF is preferred but not guaranteed to exist publicly. Use only items with `full_text_available: true` for reading and final evidence, and report every remaining gap.
 
 ## Reading
 

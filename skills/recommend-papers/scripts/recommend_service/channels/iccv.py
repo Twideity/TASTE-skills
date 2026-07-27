@@ -58,7 +58,7 @@ CHANNEL=conference_channel(
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
     official_fulltext_url_patterns=FULLTEXT_URL_PATTERNS,
-    fulltext_schema=4,legacy_fulltext_schemas=(2,3),
+    fulltext_schema=4,
     owner_hosts=("openaccess.thecvf.com",),owner_path_markers=("/content/iccv",),
-    edition_year_parity=1,legacy_metadata_schemas=(2,),
+    edition_year_parity=1,
 )

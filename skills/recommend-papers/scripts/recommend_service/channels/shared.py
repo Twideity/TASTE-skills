@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 import fitz
 from bs4 import BeautifulSoup
@@ -81,6 +82,94 @@ def metadata_pdf(soup: BeautifulSoup, base: str) -> str:
         if re.search(r"\.pdf(?:$|[?#])", href, re.I) or label in {"pdf", "paper", "download pdf"}:
             return urljoin(base, href)
     return ""
+
+
+def google_docs_viewer_url(source_pdf_url: str) -> str:
+    return (
+        "https://docs.google.com/gview?embedded=true&url="
+        f"{quote(clean(source_pdf_url), safe='')}"
+    )
+
+
+def google_docs_viewer_pdf(
+    source_pdf_url: str,
+    *,
+    timeout: int = 90,
+) -> tuple[bytes, dict[str, Any]]:
+    """Resolve a server-side Google viewer for one exact source PDF URL."""
+    source_pdf_url = clean(source_pdf_url)
+    viewer_url = google_docs_viewer_url(source_pdf_url)
+    result: dict[str, Any] = {
+        "source_pdf_url": source_pdf_url,
+        "viewer_url": viewer_url,
+    }
+    transient_history: list[dict[str, Any]] = []
+    for attempt_index in range(3):
+        try:
+            response = get(viewer_url, timeout=timeout)
+            current = {**result, "viewer_receipt": receipt(response)}
+            content_type = clean(response.headers.get("Content-Type")).lower()
+            if not response.ok or "html" not in content_type:
+                current["status"] = "viewer_unavailable"
+                retryable = response.status_code == 204
+            else:
+                start = response.text.rfind("_init(")
+                end = response.text.find(");</script>", start)
+                if start < 0 or end < 0:
+                    return b"", {**current, "status": "viewer_payload_missing"}
+                payload = json.loads(response.text[start + len("_init("):end])
+
+                def strings(value: Any):
+                    if isinstance(value, str):
+                        yield value
+                    elif isinstance(value, list):
+                        for item in value:
+                            yield from strings(item)
+
+                values = list(strings(payload))
+                if source_pdf_url not in values:
+                    return b"", {**current, "status": "source_binding_mismatch"}
+                secure_urls = []
+                for value in values:
+                    parsed = urlparse(value)
+                    if (
+                        parsed.scheme == "https"
+                        and parsed.hostname
+                        and parsed.hostname.endswith(".googleusercontent.com")
+                        and "/viewer/secure/pdf/" in parsed.path
+                    ):
+                        secure_urls.append(value)
+                current["viewer_state"] = payload[-1] if isinstance(payload, list) and payload else None
+                if len(set(secure_urls)) != 1:
+                    current["status"] = "source_pdf_unavailable"
+                    retryable = True
+                else:
+                    pdf_response = get(secure_urls[0], timeout=timeout)
+                    current["pdf_receipt"] = receipt(pdf_response)
+                    if not pdf_response.ok or not pdf_response.content.startswith(b"%PDF"):
+                        return b"", {**current, "status": "resolved_content_not_pdf"}
+                    if transient_history:
+                        current["viewer_retry_history"] = transient_history
+                    return pdf_response.content, {**current, "status": "pdf_resolved"}
+            if not retryable or attempt_index == 2:
+                if transient_history:
+                    current["viewer_retry_history"] = transient_history
+                return b"", current
+            transient_history.append({
+                "attempt": attempt_index + 1,
+                "status": current["status"],
+                "viewer_receipt": current["viewer_receipt"],
+            })
+            time.sleep(float(attempt_index + 1))
+        except Exception as exc:
+            return b"", {
+                **result,
+                "status": "viewer_error",
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:300],
+                **({"viewer_retry_history": transient_history} if transient_history else {}),
+            }
+    raise AssertionError("unreachable viewer retry state")
 
 
 def match_urls(pattern: str, blob: str, build) -> list[str]:
