@@ -27,7 +27,6 @@ from .channels.runtime import (
 )
 
 
-ARXIV_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 OPENSEARCH_NS = "http://a9.com/-/spec/opensearch/1.1/"
 DEFAULT_ARXIV_AI_CATEGORIES = ("cs.AI", "cs.LG", "stat.ML", "cs.CL", "cs.CV", "cs.IR", "cs.RO", "eess.SY", "cs.MA", "cs.NE")
 BIORXIV_RECHECK_DAYS = 3
@@ -117,29 +116,6 @@ def _arxiv_month_chunks(days: list[str]) -> list[list[str]]:
     return list(chunks.values())
 
 
-def _arxiv_entry(entry: ET.Element) -> dict[str, Any]:
-    published = date_text(entry.findtext("atom:published", default="", namespaces=ARXIV_NS))
-    entry_url = clean(entry.findtext("atom:id", default="", namespaces=ARXIV_NS))
-    versioned_id = entry_url.split("/abs/", 1)[-1].rstrip("/") if "/abs/" in entry_url else entry_url.rstrip("/").rsplit("/", 1)[-1]
-    arxiv_id = re.sub(r"v\d+$", "", versioned_id, flags=re.I)
-    links = {link.attrib.get("title") or link.attrib.get("rel") or "": link.attrib.get("href") or "" for link in entry.findall("atom:link", ARXIV_NS)}
-    return normalize({
-        "title": entry.findtext("atom:title", default="", namespaces=ARXIV_NS),
-        "abstract": entry.findtext("atom:summary", default="", namespaces=ARXIV_NS),
-        "authors": [author.findtext("atom:name", default="", namespaces=ARXIV_NS) for author in entry.findall("atom:author", ARXIV_NS)],
-        "published": published,
-        "url": entry_url,
-        "pdf_url": links.get("pdf") or f"https://arxiv.org/pdf/{arxiv_id}",
-        "venue": "arXiv",
-        "categories": [item.attrib.get("term") for item in entry.findall("atom:category", ARXIV_NS) if item.attrib.get("term")],
-        "identifiers": {
-            "arxiv_id": arxiv_id,
-            "arxiv_versioned_id": versioned_id,
-            "doi": clean(entry.findtext("arxiv:doi", default="", namespaces=ARXIV_NS)),
-        },
-    }, "arxiv")
-
-
 class _ArxivRangeTooLarge(RuntimeError):
     def __init__(self, total: int):
         super().__init__(f"arXiv range exposes {total} records")
@@ -214,6 +190,8 @@ def _preprint_shard_valid(
 
 
 def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from .channels.arxiv import parse_atom_entries
+
     search_query = f"cat:{category} AND submittedDate:[{start_date.replace('-', '')}0000 TO {end_date.replace('-', '')}2359]"
     rows: list[dict[str, Any]] = []
     receipts = []
@@ -259,13 +237,12 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
         if total is not None and total != page_total:
             raise RuntimeError(f"arXiv totalResults changed during pagination for {category} {start_date}..{end_date}: {total} -> {page_total}")
         total = page_total
-        entries = root.findall("atom:entry", ARXIV_NS)
-        page_rows = [_arxiv_entry(entry) for entry in entries]
+        page_rows = [normalize(row, "arxiv") for row in parse_atom_entries(root)]
         _assert_complete_preprint_rows(page_rows, source="arxiv", expected_category=category)
         write_json(stage_path, {"schema_version": 1, "query": search_query, "category": category, "start_date": start_date, "end_date": end_date, "offset": offset, "server_total": total, "papers": page_rows, "fetched_at": now_iso()})
         rows.extend(page_rows)
         offset += len(page_rows)
-        if not entries:
+        if not page_rows:
             break
     if total is None or len(rows) != total:
         raise RuntimeError(f"arXiv exhaustive pagination failed for {category}: expected={total}, fetched={len(rows)}")

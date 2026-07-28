@@ -264,6 +264,61 @@ def _fallback_evidence_ok(
             "doi_conflict": doi_conflict,
         }
 
+    if evidence_type == "arxiv_identity":
+        match = clean(evidence.get("match")).lower()
+        expected_doi = clean(identifiers.get("doi") or paper.get("doi")).lower()
+        observed_doi = clean(evidence.get("doi")).lower()
+        doi_match = bool(expected_doi and observed_doi == expected_doi)
+        doi_conflict = bool(expected_doi and observed_doi and not doi_match)
+        title_match = _title_key(evidence.get("title")) == _title_key(paper.get("title"))
+        expected_authors = _author_families(paper.get("authors"))
+        observed_authors = _author_families(evidence.get("authors"))
+        author_overlap = len(expected_authors & observed_authors)
+        versioned_id = clean(evidence.get("arxiv_versioned_id")).lower()
+        requested = urlparse(unquote(clean(attempt.get("requested_url") or attempt.get("url"))))
+        observed_id = (
+            requested.path.split("/pdf/", 1)[1].removesuffix(".pdf").rstrip("/").lower()
+            if "/pdf/" in requested.path else ""
+        )
+        locator_match = bool(
+            versioned_id
+            and observed_id == versioned_id
+            and (requested.netloc.lower() == "arxiv.org" or requested.netloc.lower().endswith(".arxiv.org"))
+        )
+        match_evidence = bool(
+            (match == "exact_doi" and doi_match)
+            or (match == "exact_title_authors" and title_match)
+            or (
+                match == "abstract_authors"
+                and float(evidence.get("abstract_token_coverage") or 0) >= 0.8
+                and float(evidence.get("author_family_coverage") or 0) >= 0.6
+                and int(evidence.get("author_family_overlap") or 0) >= 2
+            )
+        )
+        retitled_identity = bool(
+            (match == "exact_doi" and doi_match)
+            or (match == "abstract_authors" and match_evidence)
+        )
+        accepted = bool(
+            clean(attempt.get("delegated_channel")).lower() == "arxiv"
+            and locator_match
+            and author_overlap >= 1
+            and not doi_conflict
+            and match_evidence
+        )
+        return accepted, {
+            "type": evidence_type,
+            "match": match,
+            "delegated_channel_match": clean(attempt.get("delegated_channel")).lower() == "arxiv",
+            "versioned_locator_match": locator_match,
+            "title_match": title_match,
+            "author_family_overlap": author_overlap,
+            "doi_match": doi_match,
+            "doi_conflict": doi_conflict,
+            "exact_doi_identity": bool(match == "exact_doi" and doi_match),
+            "retitled_identity": retitled_identity,
+        }
+
     return False, {"reason": "unknown_identity_evidence_type", "type": evidence_type}
 
 
@@ -350,12 +405,13 @@ def identity_validator(
         identifier_match = bool(evidence) and (
             all(evidence.values()) if require_all_identifiers else any(evidence.values())
         )
+        retitled_arxiv_fallback = bool(
+            kind == "arxiv_exact_title_pdf"
+            and fallback_evidence.get("retitled_identity") is True
+        )
         accepted = bool(
-            baseline_ok
-            and (
-                official_route
-                or verified_fallback_route
-            )
+            (baseline_ok or retitled_arxiv_fallback)
+            and (official_route or verified_fallback_route)
         )
         return accepted, {
             "channel": channel_id,
@@ -370,6 +426,7 @@ def identity_validator(
             "identifier_evidence": evidence,
             "identifier_match": identifier_match,
             "verified_fallback_route": verified_fallback_route,
+            "retitled_arxiv_fallback": retitled_arxiv_fallback,
             "fallback_identity_evidence": fallback_evidence,
             "fallback_kind": kind,
             "allowed_fallback_routes": list(routes),

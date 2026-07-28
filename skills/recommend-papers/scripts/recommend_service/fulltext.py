@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 import fitz
 from bs4 import BeautifulSoup
@@ -19,7 +19,9 @@ from filelock import FileLock
 
 from .credentials import openreview_settings
 from .channels import channel_for_paper
-from .channels.shared import google_docs_viewer_pdf
+from .channels.arxiv import exact_title_pdf_candidates, official_pdf_candidate as arxiv_pdf_candidate
+from .channels.acm_shared import acm_pdf_content
+from .channels.shared import google_docs_viewer_url
 from .http import bounded_request_policy, cooldown_remaining, get, receipt, service_call, service_for
 from .metadata import clean, paper_identity
 from .storage import DATA_ROOT, FULLTEXT_CACHE_ROOT, now_iso, read_json, safe_write_target, stable_hash, update_run, write_json, write_text
@@ -272,6 +274,13 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
 
     def add(url: Any, kind: str, **fields: Any) -> None:
         value = clean(url)
+        if "arxiv.org" in urlparse(value).netloc.lower():
+            delegated = arxiv_pdf_candidate(value)
+            if delegated is None:
+                return
+            value = delegated["url"]
+            fields.setdefault("delegated_channel", "arxiv")
+            fields.setdefault("arxiv_candidate_kind", delegated["kind"])
         if value.startswith("http") and value not in seen:
             seen.add(value)
             candidates.append({"url": value, "kind": kind, **fields})
@@ -450,11 +459,26 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                             "doi": observed_doi,
                         }
                         oa = item.get("openAccessPdf") if isinstance(item.get("openAccessPdf"), dict) else {}
-                        add(oa.get("url"), "semantic_scholar_exact_title_pdf", identity_evidence=evidence)
-                        if clean(external.get("ArXiv")):
+                        oa_url = clean(oa.get("url"))
+                        if "arxiv.org" in urlparse(oa_url).netloc.lower():
+                            candidate = arxiv_pdf_candidate(oa_url)
+                            if candidate:
+                                add(
+                                    candidate["url"],
+                                    "semantic_scholar_arxiv_pdf",
+                                    delegated_channel="arxiv",
+                                    arxiv_candidate_kind=candidate["kind"],
+                                    identity_evidence=evidence,
+                                )
+                        else:
+                            add(oa_url, "semantic_scholar_exact_title_pdf", identity_evidence=evidence)
+                        candidate = arxiv_pdf_candidate(external.get("ArXiv"))
+                        if candidate:
                             add(
-                                f"https://arxiv.org/pdf/{clean(external.get('ArXiv'))}",
+                                candidate["url"],
                                 "semantic_scholar_arxiv_pdf",
+                                delegated_channel="arxiv",
+                                arxiv_candidate_kind=candidate["kind"],
                                 identity_evidence=evidence,
                             )
                         break
@@ -514,49 +538,18 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
             except Exception as exc:
                 receipts.append({"kind": "hal_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
     if include_oa_lookups and title and "arxiv_title" in fallback_routes:
-        arxiv_cooldown = cooldown_remaining("arxiv")
-        if arxiv_cooldown > 0:
-            receipts.append({"kind": "arxiv_title_lookup", "status": "skipped_cooldown", "cooldown_remaining_seconds": round(arxiv_cooldown, 3)})
-        else:
-            try:
-                with bounded_request_policy(max_attempts=2, max_wait_seconds=6.0, wall_timeout_seconds=30.0):
-                    response = get(
-                        "https://export.arxiv.org/api/query",
-                        params={"search_query": f'ti:"{title}"', "start": 0, "max_results": 5},
-                        timeout=30,
-                    )
-                receipts.append({"kind": "arxiv_title_lookup", **receipt(response)})
-                if response.ok:
-                    namespace = {"a": "http://www.w3.org/2005/Atom"}
-                    root = ET.fromstring(response.content)
-                    for entry in root.findall("a:entry", namespace):
-                        candidate_title = clean(entry.findtext("a:title", default="", namespaces=namespace))
-                        if _title_key(candidate_title) != _title_key(title):
-                            continue
-                        authors = [
-                            clean(author.findtext("a:name", default="", namespaces=namespace))
-                            for author in entry.findall("a:author", namespace)
-                        ]
-                        authors = [author for author in authors if author]
-                        if _author_family_tokens(paper.get("authors")) and not (
-                            _author_family_tokens(paper.get("authors"))
-                            & _author_family_tokens(authors)
-                        ):
-                            continue
-                        arxiv_url = clean(entry.findtext("a:id", default="", namespaces=namespace))
-                        if arxiv_url:
-                            add(
-                                arxiv_url.replace("/abs/", "/pdf/"),
-                                "arxiv_exact_title_pdf",
-                                identity_evidence={
-                                    "type": "title_authors",
-                                    "title": candidate_title,
-                                    "authors": authors,
-                                },
-                            )
-                        break
-            except Exception as exc:
-                receipts.append({"kind": "arxiv_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+        delegated, arxiv_receipts = exact_title_pdf_candidates(paper)
+        receipts.extend(arxiv_receipts)
+        for candidate in delegated:
+            add(
+                candidate["url"],
+                candidate["kind"],
+                **{
+                    key: value
+                    for key, value in candidate.items()
+                    if key not in {"url", "kind"}
+                },
+            )
     return candidates, receipts
 
 
@@ -584,13 +577,27 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
         else:
             attempts.append(attempt)
     attempted_urls: set[str] = set()
+    attempted_acm_sources: set[str] = set()
 
     def try_candidates(items: list[dict[str, Any]]) -> tuple[str, Path | None]:
         for candidate in items:
             url = candidate["url"]
             if url in attempted_urls:
                 continue
+            viewer_source = clean(candidate.get("viewer_source_pdf_url"))
+            parsed_url = urlparse(url)
+            acm_source = viewer_source or (
+                url
+                if parsed_url.netloc.lower() == "dl.acm.org"
+                and parsed_url.path.lower().startswith("/doi/pdf/")
+                else ""
+            )
+            if acm_source and acm_source in attempted_acm_sources:
+                attempted_urls.add(url)
+                continue
             attempted_urls.add(url)
+            if acm_source:
+                attempted_acm_sources.add(acm_source)
             attempt: dict[str, Any] = {
                 **candidate,
                 "requested_url": url,
@@ -598,7 +605,7 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
             }
             service = service_for(url)
             remaining = cooldown_remaining(service)
-            if remaining > 0:
+            if remaining > 0 and not acm_source:
                 attempt.update({
                     "accepted": False,
                     "status": "skipped_persisted_cooldown",
@@ -608,12 +615,16 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
                 attempts.append(attempt)
                 continue
             try:
-                viewer_source = clean(candidate.get("viewer_source_pdf_url"))
-                if viewer_source:
-                    content, viewer_result = google_docs_viewer_pdf(viewer_source)
-                    attempt["viewer_resolution"] = viewer_result
+                if acm_source:
+                    content, resolution = acm_pdf_content(acm_source, timeout=45)
+                    attempt["acm_resolution"] = resolution
+                    if resolution.get("viewer_resolution") is not None:
+                        attempt["viewer_resolution"] = resolution["viewer_resolution"]
                     if not content:
-                        attempt.update({"accepted": False, "reason": "viewer_pdf_unavailable"})
+                        for key in ("status_code", "error_type", "message", "retry_history"):
+                            if resolution.get(key) is not None:
+                                attempt[key] = resolution[key]
+                        attempt.update({"accepted": False, "reason": "acm_pdf_unavailable"})
                 else:
                     response = get(url, timeout=45)
                     attempt.update(receipt(response))
@@ -625,6 +636,8 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
                     elif not content.startswith(b"%PDF"):
                         attempt.update({"accepted": False, "reason": "not_pdf"})
                 if content and content.startswith(b"%PDF"):
+                    if acm_source:
+                        attempted_urls.add(google_docs_viewer_url(acm_source))
                     text, pdf_path, attempt = _validate_pdf_content(paper, content, target_dir, attempt)
                     if text:
                         attempts.append(attempt)

@@ -23,6 +23,7 @@ USER_AGENT = "TASTE-Recommend-Papers/1.0"
 DEFAULT_TIMEOUT = 30
 MIN_INTERVALS = {
     "arxiv": 5.1,
+    "arxiv_pdf": 3.1,
     "biorxiv": 1.0,
     "openreview": 2.0,
     "dblp": 1.0,
@@ -43,6 +44,7 @@ MIN_INTERVALS = {
 }
 DEFAULT_CONCURRENCY = {
     "arxiv": 1,
+    "arxiv_pdf": 2,
     "biorxiv": 2,
     # TASTE serializes official OpenReview client/API/PDF access through one
     # shared service gate.  Keep that safe default while still allowing an
@@ -81,8 +83,10 @@ _request_policy: ContextVar[dict[str, float | int | None]] = ContextVar(
 
 def service_for(url: str) -> str:
     host = urlparse(url).netloc.lower()
-    if "arxiv.org" in host:
+    if host == "export.arxiv.org":
         return "arxiv"
+    if host == "arxiv.org" or host.endswith(".arxiv.org"):
+        return "arxiv_pdf"
     if "biorxiv.org" in host or "medrxiv.org" in host:
         return "biorxiv"
     if "openreview.net" in host:
@@ -495,7 +499,7 @@ def get(url: str, *, params: dict | None = None, headers: dict | None = None, ti
     # distinguish a transient request from a sustained shared-IP throttle.
     # Daily/month staging makes a later invocation resumable; eight attempts
     # with exponential 30/60/120/... waits could pin one page for 22.5 minutes.
-    max_attempts = max(1, int(configured_attempts)) if configured_attempts is not None else (3 if family == "arxiv" else 5)
+    max_attempts = max(1, int(configured_attempts)) if configured_attempts is not None else (3 if family in {"arxiv", "arxiv_pdf"} else 5)
     candidates = _dblp_url_candidates(url) if family == "dblp" else [url]
     candidate_index = 0
     for attempt in range(1, max_attempts + 1):

@@ -18,12 +18,16 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Callable
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import fitz
 from filelock import FileLock
 
+from .arxiv import (
+    CHANNEL as ARXIV_CHANNEL,
+    exact_title_match as arxiv_exact_title_match,
+)
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, finish, set_track, worker_count
 from .shared import google_docs_viewer_pdf, google_docs_viewer_url, metadata_authors, metadata_pdf
 from ..http import bounded_request_policy, cooldown_remaining, get, post, receipt
@@ -151,10 +155,132 @@ def _doi_from_soup(soup: BeautifulSoup) -> str:
     return match.group(0).rstrip(".,)") if match else ""
 
 
+def acm_pdf_content(
+    source_pdf_url: Any,
+    *,
+    timeout: int = 90,
+) -> tuple[bytes, dict[str, Any]]:
+    """Resolve one ACM PDF through the sole direct-then-viewer path."""
+    source_url = clean(source_pdf_url)
+    result: dict[str, Any] = {"source_pdf_url": source_url}
+    parsed = urlparse(source_url)
+    if (
+        not source_url
+        or parsed.netloc.lower() != "dl.acm.org"
+        or not parsed.path.lower().startswith("/doi/pdf/")
+    ):
+        return b"", {**result, "status": "invalid_acm_pdf_url"}
+
+    remaining = cooldown_remaining("acm")
+    if remaining > 0:
+        result.update({
+            "status": "direct_skipped_cooldown",
+            "direct_receipt": {
+                "status": "skipped_persisted_cooldown",
+                "service": "acm",
+                "url": source_url,
+                "cooldown_remaining_seconds": round(remaining, 3),
+            },
+        })
+    else:
+        try:
+            response = get(
+                source_url,
+                timeout=timeout,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; TASTE-Recommend-Papers/1.0)",
+                    "Accept": "application/pdf,*/*;q=0.8",
+                },
+            )
+            direct_receipt = receipt(response)
+            result.update(direct_receipt)
+            result["direct_receipt"] = direct_receipt
+            if response.ok and response.content.startswith(b"%PDF"):
+                return response.content, {**result, "status": "direct_pdf"}
+            result["status"] = "direct_not_pdf"
+        except Exception as exc:
+            result.update({
+                "status": "direct_error",
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:500],
+                "retry_history": list(getattr(exc, "_taste_retry_history", []) or []),
+            })
+
+    content, viewer_result = google_docs_viewer_pdf(source_url, timeout=timeout)
+    result["viewer_resolution"] = viewer_result
+    if content and content.startswith(b"%PDF"):
+        return content, {**result, "status": "viewer_pdf"}
+    result["status"] = "viewer_not_pdf"
+    return b"", result
+
+
+def _acm_pdf_front_text(content: bytes) -> str:
+    if not content.startswith(b"%PDF"):
+        return ""
+    document = fitz.open(stream=content, filetype="pdf")
+    try:
+        return "\n".join(page.get_text("text") for page in list(document)[:3])
+    finally:
+        document.close()
+
+
+def _acm_pdf_abstract(content: bytes) -> str:
+    text = _acm_pdf_front_text(content)
+    match = re.search(
+        r"\bAbstract\b\s*[:—-]?\s*(.{80,8000}?)(?=\n\s*(?:(?:\*|∗)?\s*Corresponding author|This work is licensed|1\.?\s+Introduction|Keywords?|Index Terms|CCS Concepts|ACM Reference Format)\b)",
+        text,
+        re.I | re.S,
+    )
+    if not match:
+        return ""
+    abstract = re.sub(r"([A-Za-z])-\s+([a-z])", r"\1\2", match.group(1))
+    abstract = clean(abstract)
+    return abstract if abstract_is_real(abstract) else ""
+
+
+def _acm_pdf_identity(
+    row: dict[str, Any],
+    source_pdf_url: Any,
+    content: bytes,
+) -> tuple[bool, dict[str, Any]]:
+    text = _acm_pdf_front_text(content)
+    expected_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+    parsed = urlparse(clean(source_pdf_url))
+    source_doi = (
+        unquote(parsed.path.split("/doi/pdf/", 1)[1]).strip("/").lower()
+        if "/doi/pdf/" in parsed.path.lower()
+        else ""
+    )
+    expected_title = title_key(row.get("title"))
+    title_match = bool(expected_title and expected_title in title_key(text[:12000]))
+    expected_authors = _author_family_tokens(row.get("authors"))
+    observed_tokens = set(re.findall(r"[a-z][a-z'-]+", text[:12000].lower()))
+    author_overlap = len(expected_authors & observed_tokens)
+    doi_locator_match = bool(
+        expected_doi
+        and parsed.netloc.lower() == "dl.acm.org"
+        and source_doi == expected_doi
+    )
+    accepted = bool(doi_locator_match and title_match and expected_authors and author_overlap)
+    return accepted, {
+        "doi_locator_match": doi_locator_match,
+        "title_match": title_match,
+        "author_family_overlap": author_overlap,
+        "accepted": accepted,
+    }
+
+
 def _official_pdf_abstract(row: dict[str, Any]) -> str:
     pdf_url = clean(row.get("pdf_url"))
     if not pdf_url:
         return ""
+    parsed = urlparse(pdf_url)
+    if parsed.netloc.lower() == "dl.acm.org" and parsed.path.lower().startswith("/doi/pdf/"):
+        content, resolution = acm_pdf_content(pdf_url)
+        row.setdefault("metadata", {})["pdf_abstract_receipt"] = resolution
+        identity_ok, identity_audit = _acm_pdf_identity(row, pdf_url, content)
+        row["metadata"]["pdf_abstract_identity"] = identity_audit
+        return _acm_pdf_abstract(content) if identity_ok else ""
     try:
         response = get(pdf_url, timeout=90, headers={"User-Agent": "Mozilla/5.0 (compatible; TASTE-Recommend-Papers/1.0)"})
         row.setdefault("metadata", {})["pdf_abstract_receipt"] = receipt(response)
@@ -243,91 +369,26 @@ def _openalex_abstract(index: Any) -> str:
     return clean(" ".join(word for _, word in sorted(positions)))
 
 
-def _www_acm_pdf_front_text(content: bytes) -> str:
-    if not content.startswith(b"%PDF"):
-        return ""
-    document = fitz.open(stream=content, filetype="pdf")
-    try:
-        return "\n".join(page.get_text("text") for page in list(document)[:3])
-    finally:
-        document.close()
-
-
-def _www_acm_pdf_abstract(content: bytes) -> str:
-    text = _www_acm_pdf_front_text(content)
-    match = re.search(
-        r"\bAbstract\b\s*[:—-]?\s*(.{80,8000}?)(?=\n\s*(?:(?:\*|∗)?\s*Corresponding author|This work is licensed|1\.?\s+Introduction|Keywords|CCS Concepts|ACM Reference Format)\b)",
-        text,
-        re.I | re.S,
-    )
-    if not match:
-        return ""
-    abstract = re.sub(r"([A-Za-z])-\s+([a-z])", r"\1\2", match.group(1))
-    abstract = clean(abstract)
-    return abstract if abstract_is_real(abstract) else ""
-
-
 def _try_acm_pdf_abstract(row: dict[str, Any]) -> bool:
     identifiers = row.setdefault("identifiers", {})
     doi = clean(identifiers.get("doi"))
     attempts = row.setdefault("metadata", {}).setdefault("indexed_enrichment", [])
-    if not doi or cooldown_remaining("acm") > 0:
+    if not doi:
         return False
-    try:
-        response = get(f"https://dl.acm.org/doi/pdf/{doi}", timeout=60, headers={"User-Agent": "Mozilla/5.0"})
-        attempts.append({"source": "acm_dl_pdf", **receipt(response)})
-        if response.ok and response.content.startswith(b"%PDF"):
-            document = fitz.open(stream=response.content, filetype="pdf")
-            try:
-                text = "\n".join(page.get_text("text") for page in list(document)[:3])
-            finally:
-                document.close()
-            match = re.search(r"\bAbstract\b\s*[:—-]?\s*(.{80,6000}?)(?=\n\s*(?:1\.?\s+Introduction|Keywords|CCS Concepts|ACM Reference Format)\b)", text, re.I | re.S)
-            if match and abstract_is_real(match.group(1)):
-                row["abstract"] = clean(match.group(1))
-                row["pdf_url"] = response.url
-                return True
-    except Exception as exc:
-        attempts.append({"source": "acm_dl_pdf", "error": str(exc)[:300]})
-    return False
-
-
-def _try_www_acm_viewer_pdf_abstract(row: dict[str, Any]) -> str:
-    doi = clean((row.get("identifiers") or {}).get("doi")).lower()
-    if not doi.startswith("10.1145/") or abstract_is_real(row.get("abstract")):
-        return "skipped"
-    source = "acm_official_pdf_via_google_docs_viewer"
-    attempts = row.setdefault("metadata", {}).setdefault("indexed_enrichment", [])
-    official_pdf_url = f"https://dl.acm.org/doi/pdf/{doi}"
-    content, viewer_result = google_docs_viewer_pdf(official_pdf_url)
-    attempt = {"source": source, **viewer_result}
-    attempts.append(attempt)
-    if not content:
-        return "unresolved"
-    text = _www_acm_pdf_front_text(content)
-    expected_authors = _author_family_tokens(row.get("authors"))
-    observed_tokens = set(re.findall(r"[a-z][a-z'-]+", text[:12000].lower()))
-    if (
-        doi not in clean(text).lower()
-        or title_key(row.get("title")) not in title_key(text[:12000])
-        or not expected_authors
-        or not (expected_authors & observed_tokens)
-    ):
-        attempt["status"] = "identity_mismatch"
-        return "unresolved"
-    abstract = _www_acm_pdf_abstract(content)
-    if not abstract:
-        attempt["status"] = "invalid_or_missing_abstract"
-        return "unresolved"
-    row["abstract"] = abstract
-    row["pdf_url"] = official_pdf_url
-    row["metadata"]["pdf_url"] = google_docs_viewer_url(official_pdf_url)
-    row["metadata"]["abstract_source"] = source
-    attempt.update({
-        "status": "abstract_extracted",
-        "identity_gate": "exact_doi_title_and_author_overlap_in_official_pdf",
+    source_pdf_url = f"https://dl.acm.org/doi/pdf/{doi}"
+    content, resolution = acm_pdf_content(source_pdf_url)
+    identity_ok, identity_audit = _acm_pdf_identity(row, source_pdf_url, content)
+    attempts.append({
+        "source": "acm_dl_pdf",
+        **resolution,
+        "identity_audit": identity_audit,
     })
-    return "abstract_extracted"
+    abstract = _acm_pdf_abstract(content) if identity_ok else ""
+    if abstract:
+        row["abstract"] = abstract
+        row["pdf_url"] = resolution.get("url") or f"https://dl.acm.org/doi/pdf/{doi}"
+        return True
+    return False
 
 
 def _try_www_acm_translated_detail(row: dict[str, Any]) -> str:
@@ -557,34 +618,14 @@ def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True
             for item in attempts if isinstance(item, dict)
         )
     )
-    if not abstract_is_real(row.get("abstract")) and allow_remote_arxiv and not recent_arxiv_miss and cooldown_remaining("arxiv") <= 0:
-        try:
-            response = get("https://export.arxiv.org/api/query", params={"search_query": f'ti:\"{clean(row.get("title"))}\"', "start": 0, "max_results": 5}, timeout=90)
-            attempts.append({"source": "arxiv_title_match_for_acm", **receipt(response)})
-            if response.ok:
-                ns = {"a": "http://www.w3.org/2005/Atom"}
-                root = ET.fromstring(response.content)
-                for entry in root.findall("a:entry", ns):
-                    candidate_title = clean(entry.findtext("a:title", default="", namespaces=ns))
-                    candidate_authors = [
-                        author.findtext("a:name", default="", namespaces=ns)
-                        for author in entry.findall("a:author", ns)
-                    ]
-                    candidate_doi = clean(entry.findtext("{http://arxiv.org/schemas/atom}doi", default=""))
-                    if not _same_paper_candidate(
-                        row,
-                        title=candidate_title,
-                        authors=candidate_authors,
-                        doi=candidate_doi,
-                    ):
-                        continue
-                    row["abstract"] = clean(entry.findtext("a:summary", default="", namespaces=ns))
-                    arxiv_url = clean(entry.findtext("a:id", default="", namespaces=ns))
-                    if arxiv_url:
-                        row["pdf_url"] = clean(row.get("pdf_url")) or arxiv_url.replace("/abs/", "/pdf/")
-                    break
-        except Exception as exc:
-            attempts.append({"source": "arxiv_title_match_for_acm", "error": str(exc)[:300]})
+    if not abstract_is_real(row.get("abstract")) and allow_remote_arxiv and not recent_arxiv_miss:
+        matched, lookup = arxiv_exact_title_match(row)
+        attempts.append({"source": "arxiv_title_match_for_acm", **lookup})
+        if matched is not None:
+            row["abstract"] = clean(matched.get("abstract"))
+            candidates = ARXIV_CHANNEL.pdf_candidates(matched)
+            if candidates:
+                row["pdf_url"] = clean(row.get("pdf_url")) or candidates[0]["url"]
     elif not abstract_is_real(row.get("abstract")) and recent_arxiv_miss:
         attempts.append({"source": "arxiv_title_match_for_acm", "status": "skipped_recent_exact_title_miss"})
     return row
@@ -2011,11 +2052,9 @@ def fetch_acm_venue(
         _save_acm_checkpoint(venue_id, year, row)
     _write_acm_progress(venue_id, year, rows, "batch_index_enrichment")
     missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
-    # ACM often challenges automated clients. Stop at the first persisted
-    # cooldown so queued requests cannot each wait through the same window.
+    # The shared ACM resolver handles a direct-service cooldown by continuing
+    # through its exact-source viewer route.
     for row in list(missing_rows):
-        if cooldown_remaining("acm") > 0:
-            break
         _try_acm_pdf_abstract(row)
         _save_acm_checkpoint(venue_id, year, row)
         _write_acm_progress(venue_id, year, rows, "acm_pdf_enrichment")
@@ -2049,21 +2088,10 @@ def fetch_acm_venue(
     if venue_id == "www":
         missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
         www_detail_stats = {
-            "viewer_attempted": len(missing_rows),
-            "viewer_abstracts_filled": 0,
             "translated_detail_attempted": 0,
             "translated_detail_abstracts_filled": 0,
             "official_not_found": 0,
         }
-        with ThreadPoolExecutor(max_workers=max(1, min(2, len(missing_rows)))) as pool:
-            futures = {pool.submit(_try_www_acm_viewer_pdf_abstract, row): row for row in missing_rows}
-            for future in as_completed(futures):
-                row = futures[future]
-                if future.result() == "abstract_extracted":
-                    www_detail_stats["viewer_abstracts_filled"] += 1
-                _save_acm_checkpoint(venue_id, year, row)
-                _write_acm_progress(venue_id, year, rows, "www_acm_official_pdf_enrichment")
-        missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
         www_detail_stats["translated_detail_attempted"] = len(missing_rows)
         outcomes: dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=max(1, min(2, len(missing_rows)))) as pool:
