@@ -22,7 +22,7 @@ Treat an explicit no-Claude instruction as conversation state unless the user li
 - `incremental`: Extend or challenge a completed result. Create a child run, inspect the parent artifacts, and acquire only evidence needed for the new gap.
 - `metadata_only`: Discover terminology, authors, venues, candidates, or trends without full-text claims. Stop after metadata or shortlist.
 
-Reuse an existing validated run when it already answers the follow-up. Continue an active run when its scope is unchanged. Create a child run when the question, corpus, date range, or ranking objective materially changes; never overwrite a completed parent.
+Reuse an existing validated run when it already answers the follow-up. Continue only an `active` run when its scope is unchanged; `blocked`, `error`, and `temporarily_unresolved` runs require a new run. Before reuse, confirm that every source receipt satisfies the current channel contract, including any channel-specific selection or exhaustion evidence. Create a child run when the question, corpus, date range, or ranking objective materially changes; never overwrite a completed parent.
 
 ## Evidence stages
 

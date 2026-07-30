@@ -21,7 +21,7 @@ from .storage import (
 from .channels import channel_for_spec
 from .channels.registry import catalog_entries
 from .channels.runtime import (
-    abstract_is_real,
+    abstract_is_available_or_verified,
     assert_required_metadata,
     clean_abstract,
 )
@@ -148,7 +148,7 @@ def _assert_complete_preprint_rows(
         identities.append(identifier)
         if (
             not clean(row.get("title"))
-            or not abstract_is_real(row.get("abstract"))
+            or not abstract_is_available_or_verified(row)
             or not row.get("authors")
             or not identifier
             or (expected_day and date_text(row.get("published")) != expected_day)
@@ -703,7 +703,7 @@ def validate_plan(plan: Any) -> dict[str, Any]:
                 raise ValueError(f"sources[{index}] venue must set complete_catalog=true")
             if source.get("require_complete_abstracts") is False:
                 raise ValueError(
-                    f"sources[{index}] venue cannot disable abstracts; every formal conference record must have a real abstract"
+                    f"sources[{index}] venue cannot disable abstracts; every formal conference record must have a real abstract or structured proof that its official sources publish none"
                 )
             source["require_complete_abstracts"] = True
             if any(key in source for key in ("limit", "max_results", "sample_limit")):

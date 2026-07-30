@@ -5,7 +5,7 @@ from typing import Any
 from .base import PRESENTATION_METADATA_FIELDS
 from .fulltext_common import identity_validator
 from .registration import conference_channel
-from .runtime import IncompleteCatalogError, clean, finish, required_metadata_audit, set_presentation_type, set_track
+from .runtime import clean, finish, required_metadata_audit, set_presentation_type, set_track
 from .shared import explicit_pdf
 from ..credentials import openreview_settings
 from ..http import service_call
@@ -33,14 +33,19 @@ def _presentation_type(value):
 def _staged_page_ok(payload,venue_id,offset):
     try:
         papers=payload.get("papers")
-        return isinstance(payload,dict) and payload.get("schema_version")==2 and payload.get("venue_id")==venue_id and payload.get("offset")==offset and isinstance(papers,list) and int(payload.get("source_count") or 0)==len(papers) and required_metadata_audit(papers,PRESENTATION_METADATA_FIELDS)["required_metadata_complete"]
+        return isinstance(payload,dict) and payload.get("schema_version") in {2,3} and payload.get("venue_id")==venue_id and payload.get("offset")==offset and isinstance(papers,list) and int(payload.get("source_count") or 0)==len(papers) and required_metadata_audit(papers,PRESENTATION_METADATA_FIELDS)["required_metadata_complete"]
     except (AttributeError,TypeError,ValueError):
         return False
 def fetch_metadata(spec):
     import openreview
     year=int(spec["years"][0]); settings=openreview_settings()
     try:
-        client,login_errors=service_call("openreview",lambda:openreview.api.OpenReviewClient(baseurl="https://api2.openreview.net",username=settings["username"] or None,password=settings["password"] or None),max_attempts=5)
+        client_factory=(
+            (lambda:openreview.api.OpenReviewClient(baseurl="https://api2.openreview.net",username=settings["username"] or None,password=settings["password"] or None))
+            if year>=2024 else
+            (lambda:openreview.Client(baseurl="https://api.openreview.net",username=settings["username"] or None,password=settings["password"] or None))
+        )
+        client,login_errors=service_call("openreview",client_factory,max_attempts=5)
     except Exception as exc:raise RuntimeError(f"ICLR OpenReview client initialization failed: {type(exc).__name__}: {str(exc)[:300]}") from exc
     venue_id=f"ICLR.cc/{year}/Conference"; rows=[]; offset=0; requests=[]
     stage_dir=DATA_ROOT/"state"/"venue-staging"/ID/str(year)/"openreview"/"pages"
@@ -48,10 +53,10 @@ def fetch_metadata(spec):
         page_limit=1000
         stage_path=stage_dir/f"{offset:06d}.json"; staged=read_json(stage_path,{})
         if _staged_page_ok(staged,venue_id,offset):
-            page_rows=staged["papers"]; source_count=int(staged.get("source_count") or len(page_rows)); errors=[]; cache_status="staging_cache_hit"
+            page_rows=staged["papers"]; source_count=int(staged.get("source_count") or len(page_rows)); raw_source_count=int(staged.get("raw_source_count") or source_count); errors=[]; cache_status="staging_cache_hit"
         else:
             notes,errors=service_call("openreview",lambda:client.get_notes(content={"venueid":venue_id},limit=page_limit,offset=offset),max_attempts=5)
-            source_count=len(notes)
+            raw_source_count=len(notes)
             page_rows=[]
             for note in notes:
                 content=getattr(note,"content",{}) or {}; title=clean(_value(content.get("title"))); abstract=clean(_value(content.get("abstract")))
@@ -61,18 +66,18 @@ def fetch_metadata(spec):
                 categories=_values(content.get("primary_area"),content.get("subject_areas"),content.get("keywords"))
                 official_venue=clean(_value(content.get("venue")) or _value(content.get("Venue")) or _value(content.get("track")) or _value(content.get("Track")))
                 presentation_type=_presentation_type(official_venue)
-                if not presentation_type:
-                    raise IncompleteCatalogError(f"ICLR {year} note {note_id} has no official oral/spotlight/poster label")
+                if not presentation_type:continue
                 row={"title":title,"abstract":abstract,"authors":[clean(x) for x in authors if clean(x)],"published":"","year":year,"url":f"https://openreview.net/forum?id={note_id}","pdf_url":f"https://openreview.net/pdf?id={note_id}","venue":"ICLR","categories":categories,"identifiers":{"openreview_id":note_id,"doi":doi},"metadata":{"openreview_venue_id":venue_id,"openreview_venue":official_venue}}
                 set_track(row,clean(venue_id.rsplit("/",1)[-1]).replace("_"," "),source="openreview_venueid")
                 set_presentation_type(row,presentation_type,source="openreview_venue")
                 page_rows.append(row)
-            if source_count==len(page_rows) and required_metadata_audit(page_rows,PRESENTATION_METADATA_FIELDS)["required_metadata_complete"]:
-                write_json(stage_path,{"schema_version":2,"venue_id":venue_id,"offset":offset,"source_count":source_count,"papers":page_rows})
+            source_count=len(page_rows)
+            if page_rows and required_metadata_audit(page_rows,PRESENTATION_METADATA_FIELDS)["required_metadata_complete"]:
+                write_json(stage_path,{"schema_version":3,"venue_id":venue_id,"offset":offset,"raw_source_count":raw_source_count,"source_count":source_count,"papers":page_rows})
             cache_status="fetched"
-        requests.append({"route":"content.venueid","venue_id":venue_id,"offset":offset,"source_count":source_count,"count":len(page_rows),"retry_errors":errors,"cache_status":cache_status})
-        rows.extend(page_rows); offset+=source_count
-        if source_count<page_limit:break
+        requests.append({"route":"content.venueid","venue_id":venue_id,"openreview_api":"v2" if year>=2024 else "v1","offset":offset,"raw_source_count":raw_source_count,"source_count":source_count,"excluded_nonaccepted_count":raw_source_count-source_count,"count":len(page_rows),"retry_errors":errors,"cache_status":cache_status})
+        rows.extend(page_rows); offset+=raw_source_count
+        if raw_source_count<page_limit:break
         time.sleep(2.1)
     result,receipt=finish(spec,rows,adapter="openreview",requests=requests,proof="openreview_venueid_pagination_exhausted",discovered_count=sum(int(item.get("source_count") or 0) for item in requests),authoritative_empty=True)
     receipt["login_retry_errors"]=login_errors

@@ -12,9 +12,10 @@ from . import __version__
 from .credentials import openreview_settings
 from .claude_reads import claude_status, run_claude_reads
 from .metadata import catalog, clean
+from .channels import channel_for_spec
 from .pipeline import build_shortlist, complete, finalize, finish_stage, run_fulltext, run_metadata
 from .reading_artifacts import prepare_fast_batches, prepare_reads, validate_reads
-from .storage import CACHE_ROOT, STATE_ROOT, create_run, read_json, require_run, safe_write_target, write_json
+from .storage import CACHE_ROOT, RUNS_ROOT, STATE_ROOT, WORK_ROOT, create_run, read_json, require_run, safe_write_target, write_json
 
 
 def _command_exit_code(command: str, result: dict[str, Any]) -> int:
@@ -31,6 +32,7 @@ def _command_exit_code(command: str, result: dict[str, Any]) -> int:
         "validate-reads": {"complete"},
         "complete": {"complete"},
         "finish-stage": {"complete"},
+        "inspect": {"ok"},
     }
     if command in accepted:
         return 0 if status in accepted[command] else 2
@@ -89,7 +91,7 @@ def doctor() -> dict[str, Any]:
     python_supported = sys.version_info >= (3, 10)
     openreview_config = openreview_settings()
     path_checks = {}
-    for label, root in (("state_root", STATE_ROOT), ("cache_root", CACHE_ROOT)):
+    for label, root in (("work_root", WORK_ROOT), ("runs_root", RUNS_ROOT), ("state_root", STATE_ROOT), ("cache_root", CACHE_ROOT)):
         try:
             target = safe_write_target(root)
             existing = target
@@ -129,10 +131,64 @@ def doctor() -> dict[str, Any]:
     }
 
 
+def _metadata_reuse_audit(root: Path) -> dict[str, Any]:
+    metadata = read_json(root / "metadata.json", {})
+    source_receipts = metadata.get("source_receipts") if isinstance(metadata, dict) else []
+    if not isinstance(source_receipts, list) or not source_receipts:
+        return {"reusable": False, "status": "missing", "reasons": ["metadata_source_receipts_missing"]}
+    audits = []
+    for item in source_receipts:
+        source = item.get("source") if isinstance(item, dict) and isinstance(item.get("source"), dict) else {}
+        if clean(source.get("type")).lower() != "venue":
+            audits.append({"venue": clean(source.get("venue_id") or source.get("venue")), "reusable": True, "reason": "non_venue_source"})
+            continue
+        effective_source = item.get("effective_source") if isinstance(item.get("effective_source"), dict) else source
+        venue = clean(source.get("venue_id") or source.get("venue"))
+        if clean(item.get("status")).lower() == "authoritative_empty":
+            audits.append({"venue": venue, "reusable": True, "reason": "authoritative_empty"})
+            continue
+        try:
+            channel = channel_for_spec(source)
+            cache_info = item.get("cache") if isinstance(item.get("cache"), dict) else {}
+            cache_path = clean(cache_info.get("cache_path"))
+            cache_payload = read_json(Path(cache_path), {}) if cache_path else {}
+            valid, audit = channel.validate_cache(cache_payload, effective_source)
+            audits.append({
+                "venue": venue,
+                "year": (effective_source.get("years") or [None])[0],
+                "reusable": bool(valid),
+                "reason": "current_channel_contract" if valid else "metadata_cache_contract_mismatch",
+                "cache_path": cache_path,
+                "cache_audit": audit,
+            })
+        except (KeyError, TypeError, ValueError) as exc:
+            audits.append({
+                "venue": venue,
+                "reusable": False,
+                "reason": "metadata_reuse_audit_error",
+                "error_type": type(exc).__name__,
+            })
+    stale = [item for item in audits if not item.get("reusable")]
+    return {
+        "reusable": not stale,
+        "status": "complete" if not stale else "stale",
+        "sources": audits,
+        "reasons": [f"{item.get('venue')}: {item.get('reason')}" for item in stale],
+    }
+
+
 def inspect_run(run_dir: Path) -> dict[str, Any]:
     root = require_run(run_dir, mutable=False)
     files = [{"path": str(path), "bytes": path.stat().st_size} for path in sorted(root.rglob("*")) if path.is_file()]
-    return {"run_dir": str(root), "state": read_json(root / "run.json", {}), "file_count": len(files), "files": files}
+    reuse_audit = _metadata_reuse_audit(root)
+    return {
+        "status": "ok" if reuse_audit["reusable"] else "stale",
+        "run_dir": str(root),
+        "state": read_json(root / "run.json", {}),
+        "reuse_audit": reuse_audit,
+        "file_count": len(files),
+        "files": files,
+    }
 
 
 def _compact_metadata_result(result: dict[str, Any]) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 
 MINIMUM_PYTHON = (3, 10)
 SKILL_NAME = "recommend-papers"
@@ -21,24 +22,50 @@ REQUIREMENTS = REPOSITORY_ROOT / "requirements.txt"
 USER_SKILLS = Path.home() / ".agents" / "skills"
 INSTALLED_SKILL = USER_SKILLS / SKILL_NAME
 
-
-def data_root() -> Path:
-    system = platform.system()
-    if system == "Windows":
-        return Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "TASTE" / SKILL_NAME
-    if system == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "TASTE" / SKILL_NAME
-    xdg_data = str(os.environ.get("XDG_DATA_HOME") or "").strip()
-    return (Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share") / "taste" / SKILL_NAME
-
-
-VENV_ROOT = data_root() / "venv"
-INSTALL_STATE = data_root() / "installation.json"
-INSTALL_BACKUPS = data_root() / "skill-backups"
+sys.path.insert(0, str(SOURCE_SKILL / "scripts"))
+from runtime_layout import (  # noqa: E402
+    ENVIRONMENT_BASENAME,
+    environment_is_managed,
+    environment_root,
+    managed_python,
+    same_path,
+    venv_python,
+    work_root,
+)
 
 
-def venv_python(root: Path) -> Path:
-    return root / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python")
+WORK_ROOT = work_root()
+INSTALL_STATE = WORK_ROOT / "installation.json"
+INSTALL_BACKUPS = WORK_ROOT / "skill-backups"
+OPENREVIEW_ENV = WORK_ROOT / "config" / "read.env"
+
+
+def installed_environment() -> Path | None:
+    python = managed_python(WORK_ROOT)
+    if python is None:
+        configured = read_install_state().get("python")
+        if not isinstance(configured, str) or not configured.strip():
+            return None
+        python = Path(configured).expanduser()
+    root = environment_root(python)
+    version = python_version([str(python)])
+    expected = venv_python(root)
+    valid = python.is_absolute() and environment_is_managed(root, WORK_ROOT) and same_path(python, expected)
+    return root if valid and version and version >= MINIMUM_PYTHON else None
+
+
+def claim_environment() -> Path:
+    parent = WORK_ROOT
+    parent.mkdir(parents=True, exist_ok=True)
+    index = 0
+    while True:
+        name = ENVIRONMENT_BASENAME if index == 0 else f"{ENVIRONMENT_BASENAME}{index}"
+        candidate = parent / name
+        try:
+            candidate.mkdir()
+            return candidate
+        except FileExistsError:
+            index += 1
 
 
 def run(command: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -64,9 +91,9 @@ def candidate_pythons() -> list[list[str]]:
     configured = str(os.environ.get("RECOMMEND_PAPERS_PYTHON") or "").strip()
     if configured:
         candidates.insert(0, [str(Path(configured).expanduser())])
-    installed = venv_python(VENV_ROOT)
-    if installed.exists():
-        candidates.insert(1 if configured else 0, [str(installed)])
+    installed = installed_environment()
+    if installed is not None:
+        candidates.insert(1 if configured else 0, [str(venv_python(installed))])
     for name in ("python3.13", "python3.12", "python3.11", "python3.10", "python3", "python"):
         resolved = shutil.which(name)
         if resolved:
@@ -98,23 +125,27 @@ def select_base_python() -> list[str]:
     raise RuntimeError("No Python 3.10 or newer was found. Install Python, then rerun: python install.py")
 
 
-def prepare_environment(base_python: list[str]) -> Path:
-    target_python = venv_python(VENV_ROOT)
-    if python_version([str(target_python)]) is None:
-        if VENV_ROOT.exists():
-            backup = VENV_ROOT.with_name("venv.backup-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-            VENV_ROOT.rename(backup)
-            print(f"Preserved unusable environment at {backup}")
-        VENV_ROOT.parent.mkdir(parents=True, exist_ok=True)
-        result = run(base_python + ["-m", "venv", str(VENV_ROOT)], capture=True)
+def prepare_environment(base_python: list[str]) -> tuple[Path, bool]:
+    root = installed_environment()
+    created = root is None
+    if created:
+        root = claim_environment()
+        result = run(base_python + ["-m", "venv", str(root)], capture=True)
         if result.returncode != 0:
+            shutil.rmtree(root, ignore_errors=True)
             raise RuntimeError("Failed to create the private virtual environment: " + (result.stderr.strip() or result.stdout.strip()))
+    target_python = venv_python(root)
+    version = python_version([str(target_python)])
+    if not version or version < MINIMUM_PYTHON:
+        if created:
+            shutil.rmtree(root, ignore_errors=True)
+        raise RuntimeError("The private virtual environment does not provide Python 3.10 or newer.")
     result = run([str(target_python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(REQUIREMENTS)], capture=True)
     if result.returncode != 0:
+        if created:
+            shutil.rmtree(root, ignore_errors=True)
         raise RuntimeError("Failed to install Python dependencies: " + (result.stderr.strip() or result.stdout.strip()))
-    VENV_ROOT.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REQUIREMENTS, VENV_ROOT.parent / "requirements.txt")
-    return target_python
+    return target_python, created
 
 
 def same_installation(path: Path) -> bool:
@@ -159,12 +190,29 @@ def write_install_state(registration: str, python: Path) -> None:
     INSTALL_STATE.parent.mkdir(parents=True, exist_ok=True)
     temporary = INSTALL_STATE.with_suffix(".tmp")
     temporary.write_text(json.dumps({
+        "schema_version": 2,
         "registration": registration,
         "source": str(SOURCE_SKILL),
         "installed": str(INSTALLED_SKILL),
+        "work_root": str(WORK_ROOT),
+        "environment": str(environment_root(python)),
         "python": str(python),
+        "openreview_env": str(OPENREVIEW_ENV),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, INSTALL_STATE)
+
+
+def restore_install_state(previous: bytes | None) -> None:
+    if previous is None:
+        try:
+            INSTALL_STATE.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    INSTALL_STATE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = INSTALL_STATE.with_suffix(".tmp")
+    temporary.write_bytes(previous)
     os.replace(temporary, INSTALL_STATE)
 
 
@@ -179,19 +227,17 @@ def is_managed_copy() -> bool:
     )
 
 
-def prepare_copy(source_credentials: Path | None = None) -> Path:
+def prepare_copy() -> Path:
     staging = unique_sibling(INSTALLED_SKILL, "staging")
     shutil.copytree(
         SOURCE_SKILL,
         staging,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.env", "*.env.local"),
     )
-    if source_credentials and source_credentials.is_file():
-        shutil.copy2(source_credentials, staging / "read.env")
     return staging
 
 
-def activate_copy(staging: Path, existing: Path | None = None) -> str:
+def activate_copy(staging: Path, existing: Path | None = None) -> tuple[str, Path | None]:
     backup = None
     if existing and (existing.exists() or existing.is_symlink()):
         backup = preserve_existing(existing)
@@ -201,37 +247,46 @@ def activate_copy(staging: Path, existing: Path | None = None) -> str:
         if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
             shutil.move(str(backup), str(INSTALLED_SKILL))
         raise
-    return "existing-copy" if backup else "copy"
+    return ("existing-copy" if backup else "copy"), backup
 
 
-def register_skill() -> str:
+def register_skill() -> tuple[str, Path | None]:
     USER_SKILLS.mkdir(parents=True, exist_ok=True)
     if same_installation(INSTALLED_SKILL):
-        return "existing-link"
+        return "existing-link", None
     if is_managed_copy():
-        credentials = INSTALLED_SKILL / "read.env"
-        return activate_copy(prepare_copy(credentials), INSTALLED_SKILL)
+        return activate_copy(prepare_copy(), INSTALLED_SKILL)
     backup = None
     if INSTALLED_SKILL.exists() or INSTALLED_SKILL.is_symlink():
         backup = preserve_existing(INSTALLED_SKILL)
     if platform.system() == "Windows":
         result = run(["cmd", "/c", "mklink", "/J", str(INSTALLED_SKILL), str(SOURCE_SKILL)], capture=True)
         if result.returncode == 0:
-            return "junction"
+            return "junction", backup
         try:
-            credentials = backup / "read.env" if backup else None
-            return activate_copy(prepare_copy(credentials))
+            registration, _ = activate_copy(prepare_copy())
+            return registration, backup
         except OSError:
             if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
                 shutil.move(str(backup), str(INSTALLED_SKILL))
             raise
     try:
         INSTALLED_SKILL.symlink_to(SOURCE_SKILL, target_is_directory=True)
-        return "symlink"
+        return "symlink", backup
     except OSError:
         if backup and not INSTALLED_SKILL.exists() and not INSTALLED_SKILL.is_symlink():
             shutil.move(str(backup), str(INSTALLED_SKILL))
         raise
+
+
+def rollback_registration(registration: str, backup: Path | None) -> None:
+    if registration != "existing-link" and (INSTALLED_SKILL.exists() or INSTALLED_SKILL.is_symlink()):
+        if INSTALLED_SKILL.is_symlink() or not INSTALLED_SKILL.is_dir():
+            INSTALLED_SKILL.unlink()
+        else:
+            shutil.rmtree(INSTALLED_SKILL)
+    if backup is not None and (backup.exists() or backup.is_symlink()):
+        shutil.move(str(backup), str(INSTALLED_SKILL))
 
 
 def verify(python: Path, skill: Path = INSTALLED_SKILL) -> dict[str, object]:
@@ -247,7 +302,7 @@ def verify(python: Path, skill: Path = INSTALLED_SKILL) -> dict[str, object]:
 
 
 def ensure_read_env() -> tuple[Path, bool]:
-    path = INSTALLED_SKILL / "read.env"
+    path = OPENREVIEW_ENV
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         if not path.is_file():
@@ -257,6 +312,10 @@ def ensure_read_env() -> tuple[Path, bool]:
         except OSError:
             pass
         return path, False
+    legacy = next(
+        (candidate for candidate in (INSTALLED_SKILL / "read.env", SOURCE_SKILL / "read.env") if candidate.is_file()),
+        None,
+    )
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -268,7 +327,7 @@ def ensure_read_env() -> tuple[Path, bool]:
             pass
         return path, False
     with os.fdopen(descriptor, "wb") as handle:
-        handle.write(b"OPENREVIEW_USERNAME=\nOPENREVIEW_PASSWORD=\n")
+        handle.write(legacy.read_bytes() if legacy is not None else b"OPENREVIEW_USERNAME=\nOPENREVIEW_PASSWORD=\n")
         handle.flush()
         os.fsync(handle.fileno())
     try:
@@ -284,12 +343,32 @@ def main() -> int:
             raise RuntimeError("Run install.py from an intact TASTE-skills checkout.")
         base_python = select_base_python()
         print("Using Python " + ".".join(map(str, python_version(base_python) or ())) + f": {' '.join(base_python)}")
-        python = prepare_environment(base_python)
-        verify(python, SOURCE_SKILL)
-        registration = register_skill()
-        read_env, read_env_created = ensure_read_env()
-        doctor = verify(python)
-        write_install_state(registration, python)
+        try:
+            previous_state = INSTALL_STATE.read_bytes()
+        except FileNotFoundError:
+            previous_state = None
+        python, environment_created = prepare_environment(base_python)
+        registration = ""
+        registration_backup = None
+        read_env = OPENREVIEW_ENV
+        read_env_created = False
+        try:
+            read_env, read_env_created = ensure_read_env()
+            registration, registration_backup = register_skill()
+            write_install_state(registration, python)
+            doctor = verify(python)
+            shutil.copy2(REQUIREMENTS, WORK_ROOT / "requirements.txt")
+        except (OSError, RuntimeError):
+            try:
+                if registration:
+                    rollback_registration(registration, registration_backup)
+                if read_env_created:
+                    read_env.unlink(missing_ok=True)
+            finally:
+                restore_install_state(previous_state)
+                if environment_created:
+                    shutil.rmtree(environment_root(python), ignore_errors=True)
+            raise
         print(json.dumps({
             "status": "ok",
             "skill": str(INSTALLED_SKILL),

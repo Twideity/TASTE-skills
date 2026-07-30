@@ -16,16 +16,16 @@ From the repository root, run:
 python install.py
 ```
 
-The installer finds Python 3.10+, creates a private virtual environment outside the repository, installs dependencies, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing installations are reused; conflicting installations are preserved in the external application-data `skill-backups` directory.
+The installer finds Python 3.10+, creates a private virtual environment named `taste` in the skill work directory (or `taste1`, `taste2`, and so on when occupied), installs dependencies, records the exact environment, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing managed installations are reused; conflicting skill installations are preserved under the same work directory.
 
 In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the installed skill does not appear.
 
 ### 2. Configure OpenReview
 
-The installer creates a Git-ignored local configuration file in the installed skill and prints its exact path. With this repository linked as the installed skill, open:
+The installer creates the OpenReview configuration in the skill work directory and prints its exact path. Open that file:
 
 ```text
-skills/recommend-papers/read.env
+<work-root>/config/read.env
 ```
 
 ```dotenv
@@ -68,25 +68,22 @@ That choice remains active throughout the current Codex conversation until you e
 macOS:
 
 ```bash
-PYTHON="$HOME/Library/Application Support/TASTE/recommend-papers/venv/bin/python"
 SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-"$PYTHON" "$SERVICE" doctor
+python3 "$SERVICE" doctor
 ```
 
 Linux:
 
 ```bash
-PYTHON="${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers/venv/bin/python"
 SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-"$PYTHON" "$SERVICE" doctor
+python3 "$SERVICE" doctor
 ```
 
 Windows PowerShell equivalent:
 
 ```powershell
 $service = Join-Path $HOME ".agents\skills\recommend-papers\scripts\paper_service.py"
-$python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\python.exe"
-& $python $service doctor
+python $service doctor
 ```
 
 Continue only when the output includes:
@@ -108,7 +105,7 @@ Defaults are fallbacks rather than minimums. Each turn may independently customi
 - Conferences: the latest single year with complete usable metadata for NeurIPS, ICLR, and ICML.
 - Built-in conference coverage also includes SIGKDD/KDD, SIGIR, CIKM, AAAI, ICCV, WWW, CVPR, ACL, IJCAI, ECCV, and EMNLP. Conference metadata uses the corresponding registered channel and is cached only after the complete title-and-abstract corpus is verified. A transient error leaves the requested year unresolved rather than selecting an older edition; acquisition resumes from saved progress.
 - The skill supports 16 built-in literature channels: 14 conference channels plus arXiv and bioRxiv.
-- WWW coverage follows the official The Web Conference accepted/program lists. Missing metadata is filled only when it can be matched to the same paper; an unverified or unavailable public full text is reported as a gap rather than replaced with a different paper.
+- WWW coverage uses official The Web Conference accepted/program lists where available, and the complete DOI-bound ACM proceedings index for historical editions whose event sites have retired. Missing metadata is filled only when it can be matched to the same paper; an unverified or unavailable public full text is reported as a gap rather than replaced with a different paper.
 - arXiv: the trailing six calendar months, inclusive, across `cs.AI`, `cs.LG`, `stat.ML`, `cs.CL`, `cs.CV`, `cs.IR`, `cs.RO`, `eess.SY`, `cs.MA`, and `cs.NE` unless the user explicitly supplies categories.
 - Topic-adaptive sources: one to three additional sources selected by Codex.
 - Full-text download workers: 8 globally. Each channel has its own PDF concurrency slot, while request intervals, cross-process gates, and cooldowns are keyed by the actual API or host. The owning channel declares which official and same-paper fallback routes may run; enabling a route for one channel does not enable it for another. DBLP defaults to one slot and rotates among its three official mirrors on network/5xx failures; a long `Retry-After` is deferred instead of freezing the run. OpenReview defaults to one shared slot and cannot exceed three; official-client login/API/attachment and direct PDF/HTML requests share this gate. A worker cannot wait indefinitely for a cooldown or occupied cross-process slot. Papers deferred by 429/403/challenge are labeled temporary, then retried once through a single recovery worker after the shared cooldown instead of being reported as having no PDF. ECCV archive and virtual-page routes derive the official main PDF while excluding supplements, posters, and slides.
@@ -148,44 +145,31 @@ Chinese instructions such as `本次对话不要使用 Claude 精读，全部改
 
 The stages are composable: metadata-only, shortlist, full-text, reading, and recommendation endpoints are supported. The backend blocks only the requirements of the selected endpoint and prevents stale or mismatched evidence reuse.
 
-## Storage and cache layout
+## Work directory
 
-The repository is treated as immutable at runtime.
+The repository is read-only at runtime. The skill keeps its environment, configuration, caches, intermediate state, and run artifacts under one platform-native work directory:
 
-Persistent intermediate state follows `XDG_STATE_HOME`:
+- Windows: `%LOCALAPPDATA%\TASTE\recommend-papers`
+- macOS: `~/Library/Application Support/TASTE/recommend-papers`
+- Other systems: `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers`
 
 ```text
-${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
+<work-root>/
+├── taste/ (or taste1, taste2, ...)
+├── config/read.env
+├── cache/
+│   ├── metadata/<channel>/...
+│   └── fulltext/<channel>/<paper-identity-hash>/...
 ├── runs/<UTC-run-id>/
-└── state/
-    ├── arxiv-staging/
-    ├── biorxiv-staging/
-    └── http/
+├── state/
+│   ├── arxiv-staging/
+│   ├── biorxiv-staging/
+│   ├── venue-staging/
+│   └── http/
+└── installation.json
 ```
 
-Reusable article data follows `XDG_CACHE_HOME`:
-
-```text
-${XDG_CACHE_HOME:-~/.cache}/taste/recommend-papers/
-├── metadata/
-│   ├── arxiv/<category>/<YYYY-MM-DD>.json
-│   ├── biorxiv/<YYYY-MM-DD>.json
-│   └── <venue>/<year>.json
-└── fulltext/<channel>/<paper-identity-hash>/
-    ├── acquisition.json
-    ├── downloads/
-    ├── extracted/
-    └── reading/
-```
-
-Override the application roots with absolute paths:
-
-```bash
-export RECOMMEND_PAPERS_STATE_DIR='/absolute/path/to/state'
-export RECOMMEND_PAPERS_CACHE_DIR='/absolute/path/to/cache'
-```
-
-Cache policy can be `reuse` (prefer valid cached data), `refresh` (fetch again), or `only` (never use the network). Cached metadata and full text are validated before reuse. Incomplete acquisition can continue in a later run, while completed data becomes reusable cache.
+Cache policy can be `reuse` (prefer valid cached data), `refresh` (fetch again), or `only` (never use the network). Cached metadata and full text are validated before reuse. Identity-bound partial records remain resumable and only missing content is supplemented; a complete cache is reused directly without a supplementation step.
 
 ## Repository structure
 
@@ -204,6 +188,7 @@ skills/recommend-papers/
 │   └── service-contract.md
 └── scripts/
     ├── paper_service.py
+    ├── runtime_layout.py
     └── recommend_service/
 ```
 
@@ -236,16 +221,16 @@ Released under the [MIT License](LICENSE).
 python install.py
 ```
 
-安装器会自动寻找Python 3.10以上版本，在仓库外创建私有虚拟环境、安装依赖、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突安装会先保存到外部应用数据目录的`skill-backups`中。
+安装器会自动寻找Python 3.10以上版本，在skill工作目录内创建名为`taste`的私有虚拟环境；名称被占用时依次使用`taste1`、`taste2`等。随后安装器会安装依赖、记录实际环境、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突skill安装会保存在同一工作目录内。
 
 在Codex中使用`/skills`或输入`$recommend-papers`。安装后如未显示，请重启Codex。
 
 ### 2. 配置OpenReview账户
 
-安装器会在已安装skill中生成一个被Git忽略的本地凭据文件，并输出其准确路径。本仓库以链接方式安装时，请打开：
+安装器会在skill工作目录内生成OpenReview配置，并输出其准确路径。请打开该文件：
 
 ```text
-skills/recommend-papers/read.env
+<工作目录>/config/read.env
 ```
 
 ```dotenv
@@ -288,25 +273,22 @@ Claude不是必需依赖。安装并登录Claude CLI后，skill默认使用第�
 macOS：
 
 ```bash
-PYTHON="$HOME/Library/Application Support/TASTE/recommend-papers/venv/bin/python"
 SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-"$PYTHON" "$SERVICE" doctor
+python3 "$SERVICE" doctor
 ```
 
 Linux：
 
 ```bash
-PYTHON="${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers/venv/bin/python"
 SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-"$PYTHON" "$SERVICE" doctor
+python3 "$SERVICE" doctor
 ```
 
 Windows PowerShell等价命令：
 
 ```powershell
 $service = Join-Path $HOME ".agents\skills\recommend-papers\scripts\paper_service.py"
-$python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\python.exe"
-& $python $service doctor
+python $service doctor
 ```
 
 必须看到：
@@ -328,7 +310,7 @@ $python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\pytho
 - 会议为最新完整可用年份的 NeurIPS、ICLR、ICML。
 - 内置会议还包括 SIGKDD/KDD、SIGIR、CIKM、AAAI、ICCV、WWW、CVPR、ACL、IJCAI、ECCV、EMNLP；分别使用对应注册渠道的正式全量路径，只有完整标题与摘要全集通过验证后才会写入年度缓存。临时限流或网络故障时，该年份保持“暂未解析”，不会被误判为不存在并回退旧年份；正式抓取可从已保存进度继续。
 - skill 内置16个论文渠道：14个会议渠道，加上 arXiv 和 bioRxiv。
-- WWW 以 The Web Conference 官方录用/日程列表确定论文范围。缺失信息只有在确认属于同一篇论文时才会补齐；无法验证或未公开的全文会如实报告为缺口，不会用其他论文代替。
+- WWW 在可用时以 The Web Conference 官方录用/日程列表确定论文范围；历史会议站点已退役时，使用 DOI 绑定的完整 ACM proceedings 索引。缺失信息只有在确认属于同一篇论文时才会补齐；无法验证或未公开的全文会如实报告为缺口，不会用其他论文代替。
 - arXiv 为最近六个日历月，默认分类包括 `cs.AI`、`cs.LG`、`stat.ML`、`cs.CL`、`cs.CV`、`cs.IR`、`cs.RO`、`eess.SY`、`cs.MA`、`cs.NE`。
 - Codex根据主题增加1–3个渠道。
 - 全文下载默认全局8个worker；每个渠道有自己的PDF并发槽，请求间隔、跨进程门控和冷却则按实际API或主机管理。每个渠道分别声明可用的官方路线与同篇回退路线，给一个渠道新增路线不会自动影响其他渠道。DBLP默认1个槽位，网络错误或5xx时会在三个官方镜像间切换；过长的 `Retry-After` 会延期而不是卡住整次运行。OpenReview默认只使用1个共享槽位，且无论如何不超过3；官方client登录/API/附件与PDF/HTML直链共用同一门控和冷却。单个worker不会无限等待冷却或被占用的跨进程槽位。因429、403或challenge延期的论文会标记为暂时失败，并在冷却后由1个恢复worker自动重试一次，不会被表述为“没有PDF”。ECCV归档页和virtual页可定位官方主PDF，并排除supplement、poster与slides。
@@ -354,7 +336,7 @@ $python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\pytho
 ## 完整工作流程
 
 1. `doctor` 只读报告Python/依赖就绪状态以及OpenReview和Claude访问模式，不写运行产物。
-2. `init-run` 在XDG state目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
+2. `init-run` 在skill工作目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
 3. Codex理解研究要求，确定日期、主题、渠道和会议年份，并写入`plan.json`。
 4. `metadata` 通过每个渠道唯一的正式路径全量抓取或复用元数据，生成逐来源回执和 `metadata.json`。
 5. Codex仅根据标题和摘要为所有论文评分；`shortlist` 验证评分覆盖率并默认选择前100篇。
@@ -368,44 +350,31 @@ $python = Join-Path $env:LOCALAPPDATA "TASTE\recommend-papers\venv\Scripts\pytho
 
 元数据、初筛、全文、阅读和推荐都可以作为有意的结束阶段；后端只校验当前所选终点的必要条件，同时阻止过期或错配证据被复用。
 
-## 中间状态与缓存
+## 工作目录
 
-skill运行时将仓库视为只读。
+skill运行时将仓库视为只读，并把运行环境、配置、缓存、中间状态和任务产物统一保存在一个系统原生工作目录下：
 
-中间任务状态使用 `XDG_STATE_HOME`：
+- Windows：`%LOCALAPPDATA%\TASTE\recommend-papers`
+- macOS：`~/Library/Application Support/TASTE/recommend-papers`
+- 其他系统：`${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers`
 
 ```text
-${XDG_STATE_HOME:-~/.local/state}/taste/recommend-papers/
+<工作目录>/
+├── taste/（或taste1、taste2等）
+├── config/read.env
+├── cache/
+│   ├── metadata/<渠道>/...
+│   └── fulltext/<渠道>/<论文标识哈希>/...
 ├── runs/<UTC-run-id>/
-└── state/
-    ├── arxiv-staging/
-    ├── biorxiv-staging/
-    └── http/
+├── state/
+│   ├── arxiv-staging/
+│   ├── biorxiv-staging/
+│   ├── venue-staging/
+│   └── http/
+└── installation.json
 ```
 
-可复用论文数据使用 `XDG_CACHE_HOME`：
-
-```text
-${XDG_CACHE_HOME:-~/.cache}/taste/recommend-papers/
-├── metadata/
-│   ├── arxiv/<category>/<YYYY-MM-DD>.json
-│   ├── biorxiv/<YYYY-MM-DD>.json
-│   └── <venue>/<year>.json
-└── fulltext/<channel>/<paper-identity-hash>/
-    ├── acquisition.json
-    ├── downloads/
-    ├── extracted/
-    └── reading/
-```
-
-可以用绝对路径覆盖：
-
-```bash
-export RECOMMEND_PAPERS_STATE_DIR='/absolute/path/to/state'
-export RECOMMEND_PAPERS_CACHE_DIR='/absolute/path/to/cache'
-```
-
-缓存策略支持 `reuse`（优先使用有效缓存）、`refresh`（重新抓取）和 `only`（完全不访问网络）。元数据和全文缓存会在复用前验证；未完成的抓取可在后续任务继续，完成的数据会成为可复用缓存。
+缓存策略支持 `reuse`（优先使用有效缓存）、`refresh`（重新抓取）和 `only`（完全不访问网络）。元数据和全文缓存会在复用前验证；身份已绑定的残缺记录可续抓且只补缺失内容，完整缓存则直接复用，不再执行补全步骤。
 
 ## 开源协议
 

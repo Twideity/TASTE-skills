@@ -6,9 +6,10 @@ from bs4 import BeautifulSoup
 from .base import CONFERENCE_METADATA_FIELDS
 from .fulltext_common import identity_validator
 from .registration import conference_channel
-from .runtime import IncompleteCatalogError, abstract_is_real, catalog_response, checkpointed_details, clean, finish, response, set_track, worker_count
+from .runtime import IncompleteCatalogError, abstract_is_real, catalog_response, checkpointed_details, clean, finish, set_track, worker_count
+from .arxiv import exact_title_match as arxiv_exact_title_match
 from .shared import explicit_pdf, official_pdf_abstract, values_blob
-from ..http import receipt
+from ..http import get, receipt
 ID = "cvpr"; SOURCE = "CVF Open Access"
 FULLTEXT_IDENTIFIERS=("doi",); FULLTEXT_HOSTS=("openaccess.thecvf.com",)
 FULLTEXT_URL_PATTERNS=(r"/(?:content/cvpr\d+|content_cvpr_\d+)/",)
@@ -18,10 +19,28 @@ FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openalex_doi","unpaywall_doi","semanti
 FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,official_url_patterns=FULLTEXT_URL_PATTERNS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 
 def _detail(row):
-    r=response(row["url"],timeout=45); s=BeautifulSoup(r.text,"html.parser")
-    node=s.select_one("#abstract"); row["abstract"]=clean(node.get_text(" ",strip=True) if node else "")
-    if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_cvf_pdf")
-    row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
+    r=get(row["url"],timeout=45); metadata=row.setdefault("metadata",{}); metadata["detail_receipt"]=receipt(r)
+    if r.ok:
+        s=BeautifulSoup(r.text,"html.parser"); node=s.select_one("#abstract"); row["abstract"]=clean(node.get_text(" ",strip=True) if node else "")
+    elif r.status_code!=404:
+        r.raise_for_status()
+    pdf_not_found=False
+    if not abstract_is_real(row.get("abstract")):
+        try: official_pdf_abstract(row,source="official_cvf_pdf")
+        except Exception as exc:
+            response_status=getattr(getattr(exc,"response",None),"status_code",None)
+            metadata["abstract_pdf_error"]={"error_type":type(exc).__name__,"status_code":response_status,"message":str(exc)[:300]}
+            if response_status!=404: raise
+            pdf_not_found=True
+    if not abstract_is_real(row.get("abstract")):
+        matched,lookup=arxiv_exact_title_match(row); metadata["arxiv_abstract_lookup"]=lookup
+        if matched is not None:
+            row["abstract"]=clean(matched.get("abstract"))
+            matched_ids=matched.get("identifiers") if isinstance(matched.get("identifiers"),dict) else {}
+            row.setdefault("identifiers",{}).update({key:value for key,value in matched_ids.items() if key.startswith("arxiv_") and clean(value)})
+            metadata["abstract_source"]="arxiv_exact_title"
+    if r.status_code==404 and pdf_not_found and not abstract_is_real(row.get("abstract")):
+        metadata["official_not_found"]=True
 
 def _official_paper_url(url,year):
     path=urlparse(url).path
@@ -52,7 +71,13 @@ def fetch_metadata(spec):
         set_track(row,"Main Conference",source="cvf_collection_namespace")
         rows.append(row)
     checkpointed_details(spec,rows,adapter="cvf_openaccess",enrich=_detail,workers=worker_count(spec,8))
-    return finish(spec,rows,adapter="cvf_openaccess",requests=[receipt(r)],proof="official_cvf_index_exhausted_and_all_details_enriched",discovered_count=len(candidate_urls))
+    exclusions=[row for row in rows if row.get("metadata",{}).get("official_not_found") is True]
+    if exclusions: rows=[row for row in rows if row not in exclusions]
+    result,details=finish(spec,rows,adapter="cvf_openaccess",requests=[receipt(r)],proof="official_cvf_index_exhausted_and_all_published_details_enriched",discovered_count=len(rows))
+    if exclusions:
+        details["official_nonpublished_exclusions"]=[{"title":clean(row.get("title")),"reason":"official_detail_and_pdf_not_found"} for row in exclusions]
+        details["official_index_candidate_count"]=len(candidate_urls)
+    return result,details
 
 def pdf_candidates(paper: dict[str,Any]):
     rows=explicit_pdf(paper,"cvpr_cvf_pdf",SOURCE)

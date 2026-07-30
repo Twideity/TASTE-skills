@@ -45,6 +45,7 @@ def conference_channel(
     venue_tokens: Iterable[str] = (),
     accepted_adapters: Iterable[str] = (),
     completion_evidence_kinds: Iterable[str] = (),
+    metadata_cache_extra_validator: Callable | None = None,
     metadata_cache_path: MetadataCachePathBuilder | None = None,
     edition_year_parity: int | None = None,
     year_lookback: int = 3,
@@ -104,6 +105,22 @@ def conference_channel(
     def channel_candidates(paper: dict[str, Any]) -> list[dict[str, Any]]:
         return normalized_candidates(pdf_builder, paper)
 
+    cache_validator = conference_cache_validator(
+        channel_id,
+        schema=metadata_schema,
+        required_fields=required_metadata_fields,
+        accepted_adapters=accepted_adapters,
+        completion_evidence_kinds=completion_evidence_kinds,
+    )
+    if metadata_cache_extra_validator is not None:
+        base_validator = cache_validator
+
+        def cache_validator(payload: dict[str, Any], source: dict[str, Any]):
+            valid, audit = base_validator(payload, source)
+            extra_valid, extra_audit = metadata_cache_extra_validator(payload, source)
+            audit["channel_specific_audit"] = extra_audit
+            return valid and extra_valid, audit
+
     return Channel(
         id=channel_id,
         kind="conference",
@@ -118,13 +135,7 @@ def conference_channel(
             fetcher=metadata_fetcher,
             schema=metadata_schema,
             workers=metadata_workers,
-            cache_validator=conference_cache_validator(
-                channel_id,
-                schema=metadata_schema,
-                required_fields=required_metadata_fields,
-                accepted_adapters=accepted_adapters,
-                completion_evidence_kinds=completion_evidence_kinds,
-            ),
+            cache_validator=cache_validator,
             cache_path=metadata_cache_path or annual_metadata_cache_path(channel_id),
             required_fields=required_metadata_fields,
             edition_year_parity=edition_year_parity,

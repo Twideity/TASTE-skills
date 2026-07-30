@@ -12,11 +12,12 @@ import html
 import json
 import os
 import re
-import shutil
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urljoin, urlparse
 
@@ -27,8 +28,9 @@ from filelock import FileLock
 from .arxiv import (
     CHANNEL as ARXIV_CHANNEL,
     exact_title_match as arxiv_exact_title_match,
+    exact_title_matches as arxiv_exact_title_matches,
 )
-from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, finish, set_track, worker_count
+from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_available_or_verified, abstract_is_real, finish, set_track, worker_count
 from .shared import google_docs_viewer_pdf, google_docs_viewer_url, metadata_authors, metadata_pdf
 from ..http import bounded_request_policy, cooldown_remaining, get, post, receipt
 from ..storage import DATA_ROOT, METADATA_CACHE_ROOT, read_json, write_json
@@ -61,6 +63,26 @@ def _author_family_tokens(value: Any) -> set[str]:
         return set().union(*(_author_family_tokens(item) for item in value)) if value else set()
     tokens = re.findall(r"[a-z][a-z'-]+", clean(value).lower())
     return {tokens[-1]} if tokens else set()
+
+
+def _author_family_counts(value: Any) -> dict[str, int]:
+    """Return normalized surname counts for title-variant identity checks."""
+    if isinstance(value, dict):
+        for key in ("display_name", "name", "fullName", "creatorName"):
+            if clean(value.get(key)):
+                return _author_family_counts(value.get(key))
+        author = value.get("author")
+        return _author_family_counts(author) if author else {}
+    if isinstance(value, list):
+        counts: dict[str, int] = {}
+        for item in value:
+            for surname, count in _author_family_counts(item).items():
+                counts[surname] = counts.get(surname, 0) + count
+        return counts
+    text = unicodedata.normalize("NFKD", clean(value)).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"\s+\d{1,4}$", "", text)
+    tokens = re.findall(r"[a-z][a-z'-]+", text.lower())
+    return {tokens[-1]: 1} if tokens else {}
 
 
 def _same_paper_candidate(
@@ -252,7 +274,14 @@ def _acm_pdf_identity(
         else ""
     )
     expected_title = title_key(row.get("title"))
-    title_match = bool(expected_title and expected_title in title_key(text[:12000]))
+    front_title = title_key(text[:12000])
+    title_match = bool(expected_title and expected_title in front_title)
+    title_variant_match = False
+    variant = row.get("metadata", {}).get("official_title_variant_match") if isinstance(row.get("metadata"), dict) else None
+    registered_title = clean(variant.get("registered_title")) if isinstance(variant, dict) else ""
+    if not title_match and registered_title:
+        title_variant_match = title_key(registered_title) in front_title
+        title_match = title_variant_match
     expected_authors = _author_family_tokens(row.get("authors"))
     observed_tokens = set(re.findall(r"[a-z][a-z'-]+", text[:12000].lower()))
     author_overlap = len(expected_authors & observed_tokens)
@@ -265,6 +294,8 @@ def _acm_pdf_identity(
     return accepted, {
         "doi_locator_match": doi_locator_match,
         "title_match": title_match,
+        "title_variant_match": title_variant_match,
+        "title_match_kind": "registered_variant" if title_variant_match else "official_title",
         "author_family_overlap": author_overlap,
         "accepted": accepted,
     }
@@ -378,16 +409,23 @@ def _try_acm_pdf_abstract(row: dict[str, Any]) -> bool:
     source_pdf_url = f"https://dl.acm.org/doi/pdf/{doi}"
     content, resolution = acm_pdf_content(source_pdf_url)
     identity_ok, identity_audit = _acm_pdf_identity(row, source_pdf_url, content)
-    attempts.append({
+    pdf_attempt = {
         "source": "acm_dl_pdf",
         **resolution,
         "identity_audit": identity_audit,
-    })
+    }
+    attempts.append(pdf_attempt)
     abstract = _acm_pdf_abstract(content) if identity_ok else ""
     if abstract:
         row["abstract"] = abstract
         row["pdf_url"] = resolution.get("url") or f"https://dl.acm.org/doi/pdf/{doi}"
         return True
+    front_text = _acm_pdf_front_text(content) if identity_ok else ""
+    if (
+        len(front_text) >= 500
+        and not re.search(r"(?:^|\n)\s*Abstract\s*(?:\n|[:—-])", front_text, re.I)
+    ):
+        pdf_attempt["official_abstract_absence_candidate"] = True
     return False
 
 
@@ -448,6 +486,7 @@ def _try_www_acm_translated_detail(row: dict[str, Any]) -> str:
         abstract = _abstract_from_soup(soup)
         if not abstract_is_real(abstract):
             attempt["status"] = "invalid_or_missing_abstract"
+            attempt["identity_gate"] = "exact_doi_title_and_author_overlap"
             return "unresolved"
         row["abstract"] = abstract
         row["metadata"]["abstract_source"] = source
@@ -459,6 +498,41 @@ def _try_www_acm_translated_detail(row: dict[str, Any]) -> str:
     except Exception as exc:
         attempts.append({"source": source, "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
         return "unresolved"
+
+
+def _mark_www_abstract_unavailable(row: dict[str, Any]) -> bool:
+    if abstract_is_real(row.get("abstract")):
+        return False
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    attempts = metadata.get("indexed_enrichment") if isinstance(metadata.get("indexed_enrichment"), list) else []
+    pdf_evidence = next((
+        item for item in reversed(attempts)
+        if isinstance(item, dict)
+        and item.get("source") == "acm_dl_pdf"
+        and item.get("official_abstract_absence_candidate") is True
+        and isinstance(item.get("identity_audit"), dict)
+        and item["identity_audit"].get("accepted") is True
+    ), None)
+    detail_evidence = next((
+        item for item in reversed(attempts)
+        if isinstance(item, dict)
+        and item.get("source") == "acm_official_detail_via_google_translate"
+        and item.get("status") == "invalid_or_missing_abstract"
+        and item.get("identity_gate") == "exact_doi_title_and_author_overlap"
+    ), None)
+    doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+    if not doi.startswith("10.1145/") or pdf_evidence is None or detail_evidence is None:
+        return False
+    metadata["abstract_unavailable_verified"] = True
+    metadata["abstract_unavailable_evidence"] = {
+        "source": "acm_official_pdf_and_detail",
+        "doi": doi,
+        "identity_verified": True,
+        "official_source_checked": True,
+        "official_pdf_no_abstract_heading": True,
+        "official_detail_no_abstract": True,
+    }
+    return True
 
 
 def _indexed_enrich_once(row: dict[str, Any], *, allow_remote_arxiv: bool = True) -> dict[str, Any]:
@@ -685,6 +759,34 @@ def _batch_local_arxiv_enrich(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     return rows
 
 
+def _batch_remote_arxiv_enrich(rows: list[dict[str, Any]]) -> dict[str, int]:
+    pending = [row for row in rows if not abstract_is_real(row.get("abstract"))]
+    stats = {"attempted": len(pending), "abstracts_filled": 0}
+    if not pending:
+        return stats
+    for row, (matched, lookup) in zip(pending, arxiv_exact_title_matches(pending)):
+        row.setdefault("metadata", {}).setdefault("indexed_enrichment", []).append({
+            "source": "arxiv_batch_exact_title_for_acm",
+            **lookup,
+        })
+        if matched is None:
+            continue
+        row["abstract"] = clean(matched.get("abstract"))
+        matched_ids = matched.get("identifiers") if isinstance(matched.get("identifiers"), dict) else {}
+        row.setdefault("metadata", {})["abstract_source"] = "arxiv_exact_title"
+        row["metadata"]["arxiv_identity"] = {
+            key: clean(value)
+            for key, value in matched_ids.items()
+            if key.startswith("arxiv_") and clean(value)
+        }
+        candidates = ARXIV_CHANNEL.pdf_candidates(matched)
+        if candidates:
+            row["pdf_url"] = clean(row.get("pdf_url")) or candidates[0]["url"]
+        if abstract_is_real(row.get("abstract")):
+            stats["abstracts_filled"] += 1
+    return stats
+
+
 def _acm_stage_dir(venue_id: str, year: int):
     return DATA_ROOT / "state" / "venue-staging" / "acm" / venue_id / str(year)
 
@@ -718,10 +820,6 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
             or saved_doi != current_doi
             or clean(saved.get("venue")).lower() != clean(venue).lower()
             or clean(saved.get("year")) != str(year)
-            or (
-                not abstract_is_real(saved.get("abstract"))
-                and not saved_official_not_found
-            )
         ):
             continue
         for key in ("abstract", "pdf_url"):
@@ -733,6 +831,9 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
             row.setdefault("metadata", {})["indexed_enrichment"] = saved_metadata["indexed_enrichment"]
         if saved_metadata.get("openaire_repository_urls"):
             row.setdefault("metadata", {})["openaire_repository_urls"] = saved_metadata["openaire_repository_urls"]
+        for key in ("abstract_unavailable_verified", "abstract_unavailable_evidence"):
+            if key in saved_metadata:
+                row.setdefault("metadata", {})[key] = saved_metadata[key]
         if checkpoint_path.is_file():
             row.setdefault("metadata", {})["checkpoint_mtime"] = checkpoint_path.stat().st_mtime
         restored += 1
@@ -741,10 +842,7 @@ def _restore_acm_checkpoints(venue_id: str, venue: str, year: int, rows: list[di
 
 def _save_acm_checkpoint(venue_id: str, year: int, row: dict[str, Any]) -> None:
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    if not abstract_is_real(row.get("abstract")) and not (
-        venue_id == "www"
-        and metadata.get("www_acm_detail_status") == "official_not_found"
-    ):
+    if not title_key(row.get("title")):
         return
     write_json(_acm_checkpoint_path(venue_id, year, row), {
         "schema_version": 2,
@@ -752,6 +850,10 @@ def _save_acm_checkpoint(venue_id: str, year: int, row: dict[str, Any]) -> None:
         "year": year,
         "title_key": title_key(row.get("title")),
         "doi": clean((row.get("identifiers") or {}).get("doi")).lower(),
+        "complete": abstract_is_available_or_verified(row) or (
+            venue_id == "www"
+            and metadata.get("www_acm_detail_status") == "official_not_found"
+        ),
         "paper": row,
     })
 
@@ -763,8 +865,8 @@ def _write_acm_progress(venue_id: str, year: int, rows: list[dict[str, Any]], ph
         "year": year,
         "phase": phase,
         "total": len(rows),
-        "abstracts_complete": sum(abstract_is_real(row.get("abstract")) for row in rows),
-        "remaining": sum(not abstract_is_real(row.get("abstract")) for row in rows),
+        "abstracts_complete": sum(abstract_is_available_or_verified(row) for row in rows),
+        "remaining": sum(not abstract_is_available_or_verified(row) for row in rows),
     })
 
 
@@ -1328,7 +1430,14 @@ def _cikm_official_track(node: Any) -> str:
     )
 
 
-def _dblp_xml_urls_from_index(index_html: str, index_url: str, venue_id: str, year: int) -> list[str]:
+def _dblp_xml_urls_from_index(
+    index_html: str,
+    index_url: str,
+    venue_id: str,
+    year: int,
+    *,
+    filename_prefix: str = "",
+) -> list[str]:
     """Discover every DBLP TOC volume for a venue/year.
 
     DBLP sometimes splits one proceedings edition into multiple files (KDD
@@ -1340,11 +1449,22 @@ def _dblp_xml_urls_from_index(index_html: str, index_url: str, venue_id: str, ye
     urls: list[str] = []
     for anchor in soup.find_all("a", href=True):
         absolute = urljoin(index_url, str(anchor.get("href") or ""))
+        parsed = urlparse(absolute)
+        if (parsed.hostname or "").lower() in {
+            "dblp.org",
+            "dblp.dagstuhl.de",
+            "dblp.uni-trier.de",
+        }:
+            absolute = parsed._replace(
+                scheme="https", netloc="dblp.org", params="", query="", fragment=""
+            ).geturl()
         path = re.sub(r"[?#].*$", "", absolute)
         if prefix not in path or not path.lower().endswith(".html"):
             continue
         filename = path.rsplit("/", 1)[-1]
         if str(year) not in filename or filename.lower() == "index.html":
+            continue
+        if filename_prefix and not filename.lower().startswith(filename_prefix.lower()):
             continue
         xml_url = re.sub(r"\.html$", ".xml", path, flags=re.I)
         if xml_url not in urls:
@@ -1352,11 +1472,19 @@ def _dblp_xml_urls_from_index(index_html: str, index_url: str, venue_id: str, ye
     return urls
 
 
-def _dblp_year_xml_urls(venue_id: str, year: int, fallback_template: str) -> tuple[list[str], list[dict[str, Any]]]:
+def _dblp_year_xml_urls(
+    venue_id: str,
+    year: int,
+    fallback_template: str,
+    *,
+    filename_prefix: str = "",
+) -> tuple[list[str], list[dict[str, Any]]]:
     index_url = f"https://dblp.org/db/conf/{venue_id}/index.html"
     try:
         response = _response(index_url, timeout=90)
-        urls = _dblp_xml_urls_from_index(response.text, response.url, venue_id, year)
+        urls = _dblp_xml_urls_from_index(
+            response.text, response.url, venue_id, year, filename_prefix=filename_prefix
+        )
         return urls, [receipt(response)]
     except Exception:
         pass
@@ -1514,6 +1642,198 @@ def _sigir_title_page(
     year: int,
     existing_rows: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    page_soup = BeautifulSoup(page_html, "html.parser")
+    accepted_items = page_soup.select("li.accepted-paper-item")
+    if accepted_items:
+        track_labels = {
+            "full papers": "Full",
+            "short papers": "Short",
+            "resource and repro papers": "Resource & Reproducibility",
+            "demonstration papers": "Demo",
+            "perspectives": "Perspective",
+            "low resource papers": "Low Resource",
+            "doctoral consortium": "Doctoral Consortium",
+            "sirip/industry track": "Industry",
+            "tois papers": "TOIS",
+        }
+        seen = {title_key(row.get("title")) for row in existing_rows}
+        rows: list[dict[str, Any]] = []
+        for node in accepted_items:
+            heading = node.find_previous("h2")
+            label = clean(heading.get_text(" ", strip=True) if heading else "").lower()
+            track = track_labels.get(label)
+            title_node = node.select_one(".accepted-paper-title")
+            author_node = node.select_one(".accepted-paper-author")
+            title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+            authors = [
+                clean(value)
+                for value in re.split(
+                    r"\s*(?:,|\band\b)\s*",
+                    author_node.get_text(" ", strip=True) if author_node else "",
+                    flags=re.I,
+                )
+                if clean(value)
+            ]
+            key = title_key(title)
+            if not track or not _valid_official_title(title) or not authors or key in seen:
+                raise IncompleteCatalogError(
+                    f"SIGIR {year} official accepted catalog has an unknown track or incomplete paper"
+                )
+            seen.add(key)
+            row = {
+                "title": title,
+                "abstract": "",
+                "authors": authors,
+                "published": "",
+                "year": year,
+                "url": source_url,
+                "pdf_url": "",
+                "venue": "SIGIR",
+                "categories": [track],
+                "identifiers": {},
+                "metadata": {"official_accepted_source": source_url},
+            }
+            set_track(row, track, source="sigir_official_accepted_track")
+            rows.append(row)
+        return rows, {
+            "catalog_candidate_count": len(accepted_items),
+            "catalog_parsed_count": len(rows),
+        }
+    accordion_items = page_soup.select("main .pp-accordion-item")
+    if accordion_items:
+        track_labels = {
+            "long papers": "Full",
+            "perspectives papers": "Perspective",
+            "short papers": "Short",
+            "resource papers": "Resource",
+            "demonstrations": "Demo",
+            "doctoral consortium papers": "Doctoral Consortium",
+        }
+        seen = {title_key(row.get("title")) for row in existing_rows}
+        rows: list[dict[str, Any]] = []
+        candidate_count = 0
+        for item in accordion_items:
+            label_node = item.select_one(".pp-accordion-title-text")
+            label = clean(label_node.get_text(" ", strip=True) if label_node else "").lower()
+            track = track_labels.get(label)
+            content = item.select_one(".pp-accordion-tab-content")
+            containers = [
+                node for node in (content.find_all("p", recursive=False) if content else [])
+                if clean(node.get_text(" ", strip=True))
+            ]
+            if not track or not containers:
+                raise IncompleteCatalogError(
+                    f"SIGIR {year} official accepted-papers page has an unknown or empty track: {label}"
+                )
+            candidate_count += len(containers)
+            for node in containers:
+                title_node = node.find("strong")
+                title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+                text = clean(node.get_text(" ", strip=True))
+                remainder = clean(text[len(title):]) if title and text.startswith(title) else ""
+                authors = [
+                    clean(value)
+                    for value in re.split(r"\s*(?:,|\band\b)\s*", remainder, flags=re.I)
+                    if clean(value)
+                ]
+                key = title_key(title)
+                if not _valid_official_title(title) or not authors or key in seen:
+                    raise IncompleteCatalogError(
+                        f"SIGIR {year} official {track} catalog has incomplete or duplicate paper metadata"
+                    )
+                seen.add(key)
+                row = {
+                    "title": title,
+                    "abstract": "",
+                    "authors": authors,
+                    "published": "",
+                    "year": year,
+                    "url": source_url,
+                    "pdf_url": "",
+                    "venue": "SIGIR",
+                    "categories": [track],
+                    "identifiers": {},
+                    "metadata": {"official_accepted_source": source_url},
+                }
+                set_track(row, track, source="sigir_official_accepted_track")
+                rows.append(row)
+        return rows, {
+            "catalog_candidate_count": candidate_count,
+            "catalog_parsed_count": len(rows),
+        }
+    post_body = page_soup.select_one("section#post-section .post-body")
+    if post_body:
+        track_labels = {
+            "full papers": "Full",
+            "perspectives papers": "Perspective",
+            "reproducibility papers": "Reproducibility",
+            "short papers": "Short",
+            "resource papers": "Resource",
+            "demos": "Demo",
+            "sirip papers": "Industry",
+        }
+        containers = [
+            node for node in post_body.find_all("p", recursive=False)
+            if node.find(["b", "strong"])
+        ]
+        seen = {title_key(row.get("title")) for row in existing_rows}
+        rows: list[dict[str, Any]] = []
+        for node in containers:
+            heading = node.find_previous("h4")
+            label = clean(heading.get_text(" ", strip=True) if heading else "").lower()
+            track = track_labels.get(label)
+            title_node = node.find(["b", "strong"])
+            title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+            text = clean(node.get_text(" ", strip=True))
+            author_fragments = []
+            if title_node is not None:
+                for sibling in title_node.next_siblings:
+                    fragment = clean(
+                        sibling.get_text(" ", strip=True)
+                        if hasattr(sibling, "get_text")
+                        else str(sibling)
+                    )
+                    if fragment:
+                        author_fragments.append(fragment)
+            if any(" - " in fragment for fragment in author_fragments):
+                authors = [
+                    clean(fragment.split(" - ", 1)[0])
+                    for fragment in author_fragments
+                    if clean(fragment.split(" - ", 1)[0])
+                ]
+            else:
+                remainder = clean(text[len(title):]) if title and text.startswith(title) else ""
+                authors = [
+                    clean(value)
+                    for value in re.split(r"\s*(?:,|\band\b)\s*", remainder, flags=re.I)
+                    if clean(value)
+                ]
+            key = title_key(title)
+            if not track or not _valid_official_title(title) or not authors or key in seen:
+                raise IncompleteCatalogError(
+                    f"SIGIR {year} official accepted catalog has an unknown track or incomplete paper"
+                )
+            seen.add(key)
+            row = {
+                "title": title,
+                "abstract": "",
+                "authors": authors,
+                "published": "",
+                "year": year,
+                "url": source_url,
+                "pdf_url": "",
+                "venue": "SIGIR",
+                "categories": [track],
+                "identifiers": {},
+                "metadata": {"official_accepted_source": source_url},
+            }
+            set_track(row, track, source="sigir_official_accepted_track")
+            rows.append(row)
+        if containers:
+            return rows, {
+                "catalog_candidate_count": len(containers),
+                "catalog_parsed_count": len(rows),
+            }
     decoded = html.unescape(page_html).replace("\\u003c", "<").replace("\\u003e", ">").replace("\\u0026", "&")
     embedded = "".join(re.findall(r"<p(?:\s[^>]*)?>.*?</p>", decoded, re.I | re.S))
     soup = BeautifulSoup(embedded, "html.parser")
@@ -1659,9 +1979,229 @@ def _official_www_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict
 
 
 def _official_sigir_title_seed(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    structured_index_url = f"https://sigir-{year}.github.io/program_papers.html"
+    try:
+        index_response = get(structured_index_url, timeout=60)
+        index_response.raise_for_status()
+        jsonl_match = re.search(
+            r"loadJSONL\(\s*['\"]([^'\"]+\.jsonl)['\"]\s*\)",
+            index_response.text,
+            re.I,
+        )
+        if jsonl_match:
+            jsonl_url = urljoin(index_response.url, jsonl_match.group(1))
+            data_response = get(jsonl_url, timeout=60)
+            data_response.raise_for_status()
+            track_labels = {
+                "dc": "Doctoral Consortium",
+                "de": "Demo",
+                "fp": "Full",
+                "pp": "Perspective",
+                "rr": "Resource & Reproducibility",
+                "sp": "Short",
+                "si": "Industry",
+            }
+            excluded_prefixes = {"kn", "tt", "wk"}
+            rows: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            seen_titles: set[str] = set()
+            source_count = 0
+            excluded_counts: dict[str, int] = {}
+            for line in data_response.text.splitlines():
+                if not line.strip():
+                    continue
+                source_count += 1
+                item = json.loads(line)
+                submission_id = clean(item.get("submssion_id") or item.get("submission_id")).lower()
+                prefix = submission_id[:2]
+                if prefix in excluded_prefixes:
+                    excluded_counts[prefix] = excluded_counts.get(prefix, 0) + 1
+                    continue
+                track = track_labels.get(prefix)
+                title = clean(item.get("title"))
+                authors = [
+                    clean(author.get("name"))
+                    for author in (item.get("authors") or [])
+                    if isinstance(author, dict) and clean(author.get("name"))
+                ]
+                key = title_key(title)
+                if (
+                    not track
+                    or not submission_id
+                    or submission_id in seen_ids
+                    or not _valid_official_title(title)
+                    or not authors
+                    or key in seen_titles
+                ):
+                    raise IncompleteCatalogError(
+                        f"SIGIR {year} official structured accepted catalog has incomplete or duplicate paper metadata"
+                    )
+                seen_ids.add(submission_id)
+                seen_titles.add(key)
+                row = {
+                    "title": title,
+                    "abstract": "",
+                    "authors": authors,
+                    "published": "",
+                    "year": year,
+                    "url": index_response.url,
+                    "pdf_url": "",
+                    "venue": "SIGIR",
+                    "categories": [track],
+                    "identifiers": {},
+                    "metadata": {
+                        "official_accepted_source": index_response.url,
+                        "official_submission_id": submission_id,
+                    },
+                }
+                set_track(row, track, source="sigir_official_accepted_track")
+                rows.append(row)
+            excluded_count = sum(excluded_counts.values())
+            if not rows or source_count != len(rows) + excluded_count:
+                raise IncompleteCatalogError(
+                    f"SIGIR {year} official structured accepted catalog does not close over its records"
+                )
+            index_receipt = receipt(index_response)
+            index_receipt.update({
+                "catalog_candidate_count": len(rows),
+                "catalog_parsed_count": len(rows),
+                "catalog_source_record_count": source_count,
+                "catalog_excluded_non_paper_count": excluded_count,
+                "catalog_excluded_prefix_counts": excluded_counts,
+                "catalog_data_receipt": receipt(data_response),
+            })
+            return rows, [index_receipt]
+    except IncompleteCatalogError:
+        raise
+    except Exception:
+        pass
+    split_catalog_url = f"https://sigir.org/sigir{year}/program/accepted-papers/"
+    try:
+        landing = get(split_catalog_url, timeout=60)
+        landing.raise_for_status()
+        landing_soup = BeautifulSoup(landing.content.decode("utf-8"), "html.parser")
+        track_labels = {
+            "full-papers": "Full",
+            "short-papers": "Short",
+            "perspectives-papers": "Perspective",
+            "reproducibility-papers": "Reproducibility",
+            "demo-papers": "Demo",
+            "resource-papers": "Resource",
+            "sirip-industrial-track": "Industry",
+            "doctoral-consortium-papers": "Doctoral Consortium",
+        }
+        prefix = urlparse(landing.url).path.rstrip("/") + "/"
+        child_urls: dict[str, str] = {}
+        unknown_tracks: set[str] = set()
+        for anchor in landing_soup.find_all("a", href=True):
+            child_url = urljoin(landing.url, str(anchor.get("href") or ""))
+            parsed = urlparse(child_url)
+            if parsed.netloc.lower() != urlparse(landing.url).netloc.lower():
+                continue
+            path = parsed.path.rstrip("/") + "/"
+            if not path.startswith(prefix) or path == prefix:
+                continue
+            slug = path[len(prefix):].strip("/")
+            if "/" in slug:
+                continue
+            if slug not in track_labels:
+                unknown_tracks.add(slug)
+                continue
+            child_urls[slug] = child_url
+        if child_urls:
+            if unknown_tracks:
+                raise IncompleteCatalogError(
+                    f"SIGIR {year} split accepted catalog has unknown tracks: {sorted(unknown_tracks)}"
+                )
+            rows: list[dict[str, Any]] = []
+            seen: dict[str, tuple[str, tuple[str, ...]]] = {}
+            child_receipts: list[dict[str, Any]] = []
+            container_count = 0
+            duplicate_count = 0
+            for slug, child_url in child_urls.items():
+                response = get(child_url, timeout=60)
+                response.raise_for_status()
+                soup = BeautifulSoup(response.content.decode("utf-8"), "html.parser")
+                containers = [
+                    node for node in soup.select(".avia_textblock p")
+                    if node.find(["strong", "b"])
+                ]
+                if not containers:
+                    raise IncompleteCatalogError(
+                        f"SIGIR {year} official {track_labels[slug]} catalog is empty"
+                    )
+                parsed_count = 0
+                for node in containers:
+                    container_count += 1
+                    title_node = node.find(["strong", "b"])
+                    title = clean(title_node.get_text(" ", strip=True) if title_node else "")
+                    title = re.sub(r"^(?:●|â)\s*", "", title)
+                    text = clean(node.get_text(" ", strip=True))
+                    remainder = clean(text[len(title):]) if text.startswith(title) else ""
+                    if not remainder:
+                        bullet_title = clean(f"● {title}")
+                        remainder = clean(text[len(bullet_title):]) if text.startswith(bullet_title) else ""
+                    authors = [
+                        clean(value)
+                        for value in re.split(r"\s*(?:,|\band\b)\s*", remainder, flags=re.I)
+                        if clean(value)
+                    ]
+                    key = title_key(title)
+                    identity = (track_labels[slug], tuple(authors))
+                    if not _valid_official_title(title) or not authors:
+                        raise IncompleteCatalogError(
+                            f"SIGIR {year} official {track_labels[slug]} catalog has incomplete paper metadata"
+                        )
+                    if key in seen:
+                        if seen[key] != identity:
+                            raise IncompleteCatalogError(
+                                f"SIGIR {year} official split catalog has a conflicting duplicate title"
+                            )
+                        duplicate_count += 1
+                        continue
+                    seen[key] = identity
+                    row = {
+                        "title": title,
+                        "abstract": "",
+                        "authors": authors,
+                        "published": "",
+                        "year": year,
+                        "url": child_url,
+                        "pdf_url": "",
+                        "venue": "SIGIR",
+                        "categories": [track_labels[slug]],
+                        "identifiers": {},
+                        "metadata": {"official_accepted_source": child_url},
+                    }
+                    set_track(row, track_labels[slug], source="sigir_official_accepted_track")
+                    rows.append(row)
+                    parsed_count += 1
+                child_receipt = receipt(response)
+                child_receipt.update({
+                    "catalog_track": track_labels[slug],
+                    "catalog_container_count": len(containers),
+                    "catalog_parsed_count": parsed_count,
+                })
+                child_receipts.append(child_receipt)
+            landing_receipt = receipt(landing)
+            landing_receipt.update({
+                "catalog_candidate_count": len(rows),
+                "catalog_parsed_count": len(rows),
+                "catalog_container_count": container_count,
+                "catalog_duplicate_count": duplicate_count,
+                "catalog_track_count": len(child_urls),
+                "catalog_track_receipts": child_receipts,
+            })
+            return rows, [landing_receipt]
+    except IncompleteCatalogError:
+        raise
+    except Exception:
+        pass
     return _official_title_pages(
         year,
         [
+            f"https://sigir.org/sigir{year}/accepted-papers/",
+            f"https://sigir.org/sigir{year}/program/accepted/",
             f"https://sigir{year}.org/en-AU/pages/program/accepted-papers",
             f"https://sigir{year}.dei.unipd.it/accepted-papers.html",
             f"https://sigir{year}.dei.unipd.it/proceedings.html",
@@ -1700,25 +2240,63 @@ def _official_cikm_proceedings(year: int) -> tuple[list[dict[str, Any]], list[di
     except Exception:
         return [], []
     soup = BeautifulSoup(response.text, "html.parser")
+    requests = [receipt(response)]
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     anchors = soup.select('a.sub_title_3[href*="dl.acm.org/doi/"]')
+    wordpress_layout = False
+    if not anchors:
+        api_url = f"https://public-api.wordpress.com/wp/v2/sites/cikm{year}.org/pages"
+        try:
+            api_response = get(api_url, params={"slug": "proceedings"}, timeout=120)
+            api_response.raise_for_status()
+            pages = api_response.json()
+            rendered = (
+                ((pages[0].get("content") or {}).get("rendered"))
+                if isinstance(pages, list) and pages and isinstance(pages[0], dict)
+                else ""
+            )
+            archive_soup = BeautifulSoup(rendered, "html.parser")
+            archive_anchors = archive_soup.select('h3 > a[href*="dl.acm.org/doi/"]')
+            if archive_anchors:
+                soup = archive_soup
+                anchors = archive_anchors
+                wordpress_layout = True
+                requests.insert(0, receipt(api_response))
+            else:
+                requests.append(receipt(api_response))
+        except Exception:
+            pass
     candidate_count = len({clean(anchor.get("href")) for anchor in anchors if clean(anchor.get("href"))})
     for anchor in anchors:
         title = clean(anchor.get_text(" ", strip=True))
         key = title_key(title)
         if not looks_like_title(title) or key in seen:
             continue
-        abstract_node = anchor.find_next("div", class_="sub_txt")
-        authors_node = anchor.find_next("ul", class_="proceed_name_list_han")
-        abstract = clean(abstract_node.get_text(" ", strip=True) if abstract_node else "")
+        if wordpress_layout:
+            heading = anchor.find_parent("h3")
+            authors_node = heading.find_next_sibling("ul") if heading else None
+            abstract_parts: list[str] = []
+            sibling = authors_node.find_next_sibling() if authors_node else None
+            while sibling is not None and getattr(sibling, "name", None) not in {"h2", "h3"}:
+                if getattr(sibling, "name", None) == "p":
+                    value = clean(sibling.get_text(" ", strip=True))
+                    if value:
+                        abstract_parts.append(value)
+                sibling = sibling.find_next_sibling()
+            abstract = clean(" ".join(abstract_parts))
+            session_node = heading.find_previous("h2") if heading else None
+        else:
+            abstract_node = anchor.find_next("div", class_="sub_txt")
+            authors_node = anchor.find_next("ul", class_="proceed_name_list_han")
+            abstract = clean(abstract_node.get_text(" ", strip=True) if abstract_node else "")
+            session_node = anchor.find_previous(
+                lambda node: getattr(node, "name", None) in {"div", "h2", "h3", "h4"}
+                and "SESSION:" in clean(node.get_text(" ", strip=True))
+            )
         authors = [clean(node.get_text(" ", strip=True)) for node in authors_node.select("li")] if authors_node else []
         detail_url = urljoin(url, str(anchor.get("href") or ""))
         doi_match = re.search(r"10\.1145/\d+(?:\.\d+)?", detail_url, re.I)
-        session_node = anchor.find_previous(
-            lambda node: getattr(node, "name", None) in {"div", "h2", "h3", "h4"}
-            and "SESSION:" in clean(node.get_text(" ", strip=True))
-        )
         session = re.sub(
             r"^SESSION:\s*", "", clean(session_node.get_text(" ", strip=True) if session_node else ""), flags=re.I
         )
@@ -1734,16 +2312,27 @@ def _official_cikm_proceedings(year: int) -> tuple[list[dict[str, Any]], list[di
             "venue": "CIKM",
             "categories": [session] if session else [],
             "identifiers": {"doi": doi_match.group(0) if doi_match else ""},
-            "metadata": {"official_proceedings_source": url, "session": session},
+            "metadata": {
+                "official_proceedings_source": (
+                    f"https://public-api.wordpress.com/wp/v2/sites/cikm{year}.org/pages?slug=proceedings"
+                    if wordpress_layout else url
+                ),
+                "session": session,
+            },
         }
         set_track(row,session,source="cikm_official_proceedings_session")
         rows.append(row)
     # A partial/template page is not an authoritative proceedings corpus. The
     # common validator below remains the sole completion gate for every venue.
-    result_receipt = {**receipt(response), "catalog_candidate_count": candidate_count, "catalog_parsed_count": len(rows)}
+    result_receipt = {
+        **requests[0],
+        "catalog_candidate_count": candidate_count,
+        "catalog_parsed_count": len(rows),
+        "layout": "wordpress_acm_toc" if wordpress_layout else "conference_proceedings",
+    }
     if not rows or any(not abstract_is_real(row.get("abstract")) or not row.get("authors") for row in rows):
-        return [], [result_receipt]
-    return rows, [result_receipt]
+        return [], [result_receipt, *requests[1:]]
+    return rows, [result_receipt, *requests[1:]]
 
 
 def _official_sigir_program(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1862,23 +2451,303 @@ def _official_sigir_program(year: int) -> tuple[list[dict[str, Any]], list[dict[
     return rows, [result_receipt]
 
 
-def _merge_title_rows(primary: list[dict[str, Any]], enrichment: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _official_sigir_final_catalog(year: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read SIGIR's structured final program when that service is published."""
+    base_url = f"https://sigir{year}.dei.unipd.it/detailed-program"
+    try:
+        papers_response = get(f"{base_url}/rest/papers", timeout=120)
+        tracks_response = get(f"{base_url}/rest/tracks", timeout=60)
+        if papers_response.status_code == 404 or tracks_response.status_code == 404:
+            return [], [receipt(papers_response), receipt(tracks_response)]
+        papers_response.raise_for_status()
+        tracks_response.raise_for_status()
+    except Exception:
+        return [], []
+
+    paper_entries = papers_response.json().get("resource-list") or []
+    track_entries = tracks_response.json().get("resource-list") or []
+    tracks = {
+        int(item["track"]["id"]): item["track"]
+        for item in track_entries
+        if isinstance(item, dict)
+        and isinstance(item.get("track"), dict)
+        and str(item["track"].get("id") or "").isdigit()
+    }
+    paper_track_types = {
+        "FULL", "TOIS", "SHORT", "RES_REPRO_SUB", "PERSPECTIVES",
+        "LOW_RES", "DEMO", "DOCTORAL_CONS", "SIRIP",
+    }
+    track_labels = {
+        "FULL": "Full",
+        "TOIS": "TOIS",
+        "SHORT": "Short",
+        "PERSPECTIVES": "Perspective",
+        "LOW_RES": "Low Resource",
+        "DEMO": "Demo",
+        "DOCTORAL_CONS": "Doctoral Consortium",
+        "SIRIP": "Industry",
+    }
+    excluded = {"non_paper_track": 0, "non_paper_submission": 0, "test_entry": 0}
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for wrapper in paper_entries:
+        item = wrapper.get("paper") if isinstance(wrapper, dict) else None
+        if not isinstance(item, dict):
+            raise IncompleteCatalogError(f"SIGIR {year} final program contains a malformed paper entry")
+        track_id = int(item.get("track_id") or 0)
+        track = tracks.get(track_id) or {}
+        track_type = clean(track.get("type")).upper()
+        submission_id = clean(item.get("sheridan_id")).lower()
+        title = clean(item.get("title"))
+        abstract = clean(item.get("abstract"))
+        if track_type not in paper_track_types:
+            excluded["non_paper_track"] += 1
+            continue
+        if submission_id.startswith(("kn", "wk")):
+            excluded["non_paper_submission"] += 1
+            continue
+        if submission_id.startswith("tst") and title.lower() == "test paper":
+            excluded["test_entry"] += 1
+            continue
+        key = title_key(title)
+        doi = clean(item.get("doi")).lower()
+        if doi.startswith("110.1145/"):
+            doi = doi[1:]
+        if (
+            not _valid_official_title(title)
+            or not abstract_is_real(abstract)
+            or not submission_id
+            or not doi.startswith("10.")
+            or not key
+            or key in seen
+        ):
+            raise IncompleteCatalogError(
+                f"SIGIR {year} final program has an incomplete or duplicate published paper: {title}"
+            )
+        seen.add(key)
+        if track_type == "RES_REPRO_SUB":
+            label = re.sub(r"\s+Papers$", "", clean(track.get("name")), flags=re.I)
+        else:
+            label = track_labels.get(track_type, clean(track.get("name")))
+        detail_url = f"{base_url}/paper?paper={quote(clean(item.get('hashed_id')))}"
+        row = {
+            "title": title,
+            "abstract": abstract,
+            "authors": [],
+            "published": "",
+            "year": year,
+            "url": detail_url,
+            "pdf_url": f"https://dl.acm.org/doi/pdf/{doi}" if doi.startswith("10.1145/") else "",
+            "venue": "SIGIR",
+            "categories": [label],
+            "identifiers": {"doi": doi, "submission_id": submission_id},
+            "metadata": {
+                "official_final_program_source": f"{base_url}/rest/papers",
+                "official_track_id": track_id,
+                "official_track_type": track_type,
+            },
+        }
+        set_track(row, label, source="sigir_official_final_program_track")
+        rows.append(row)
+
+    program_receipt = {
+        **receipt(papers_response),
+        "catalog_candidate_count": len(rows),
+        "catalog_parsed_count": len(rows),
+        "program_entry_count": len(paper_entries),
+        "excluded_program_entries": excluded,
+    }
+    tracks_receipt = {**receipt(tracks_response), "track_count": len(tracks)}
+    return rows, [program_receipt, tracks_receipt]
+
+
+def _merge_title_rows(
+    primary: list[dict[str, Any]],
+    enrichment: list[dict[str, Any]],
+    *,
+    allow_title_variants: bool = False,
+    complete_author_min_similarity: float = 0.84,
+    complete_author_only_min_count: int = 0,
+    variant_author_identity: str = "set",
+    one_to_one_enrichment: bool = False,
+) -> list[dict[str, Any]]:
     by_title = {title_key(row.get("title")): row for row in enrichment if title_key(row.get("title"))}
+    by_doi = {
+        clean((row.get("identifiers") or {}).get("doi")).lower(): row
+        for row in enrichment
+        if clean((row.get("identifiers") or {}).get("doi"))
+    }
+    used_enrichment: set[str] = set()
+
+    def enrichment_key(candidate: dict[str, Any]) -> str:
+        doi = clean((candidate.get("identifiers") or {}).get("doi")).lower()
+        return f"doi:{doi}" if doi else f"title:{title_key(candidate.get('title'))}"
+
     out: list[dict[str, Any]] = []
     for row in primary:
         match = by_title.get(title_key(row.get("title")))
+        if match is not None and one_to_one_enrichment and enrichment_key(match) in used_enrichment:
+            match = None
+        variant_audit = None
+        row_doi = clean((row.get("identifiers") or {}).get("doi")).lower()
+        if match is None and row_doi:
+            candidate = by_doi.get(row_doi)
+            if candidate is not None and (
+                not one_to_one_enrichment or enrichment_key(candidate) not in used_enrichment
+            ):
+                match = candidate
+                if title_key(candidate.get("title")) != title_key(row.get("title")):
+                    variant_audit = {
+                        "source": "official_title_variant_to_dblp_acm_doi",
+                        "official_title": clean(row.get("title")),
+                        "registered_title": clean(candidate.get("title")),
+                        "identity_gate": "exact_doi",
+                    }
+        if match is None and allow_title_variants:
+            if variant_author_identity == "normalized_multiset":
+                expected_authors = _author_family_counts(row.get("authors"))
+            else:
+                expected_authors = _author_family_tokens(row.get("authors"))
+            candidates = []
+            for candidate in enrichment:
+                if one_to_one_enrichment and enrichment_key(candidate) in used_enrichment:
+                    continue
+                if variant_author_identity == "normalized_multiset":
+                    candidate_authors = _author_family_counts(candidate.get("authors"))
+                    expected_count = sum(expected_authors.values())
+                    candidate_count = sum(candidate_authors.values())
+                    author_overlap = sum(
+                        min(expected_authors.get(key, 0), candidate_authors.get(key, 0))
+                        for key in expected_authors
+                    )
+                else:
+                    candidate_authors = _author_family_tokens(candidate.get("authors"))
+                    expected_count = len(expected_authors)
+                    candidate_count = len(candidate_authors)
+                    author_overlap = len(expected_authors & candidate_authors)
+                required_overlap = 1 if min(expected_count, candidate_count) == 1 else 2
+                complete_author_match = expected_count >= 2 and expected_authors == candidate_authors
+                normalized_title = title_key(row.get("title"))
+                candidate_title = title_key(candidate.get("title"))
+                complete_author_prefix_match = bool(
+                    variant_author_identity == "normalized_multiset"
+                    and expected_count >= 1
+                    and expected_authors == candidate_authors
+                    and min(len(normalized_title), len(candidate_title)) >= 12
+                    and (
+                        normalized_title.startswith(candidate_title)
+                        or candidate_title.startswith(normalized_title)
+                    )
+                )
+                complete_author_only_match = (
+                    complete_author_only_min_count > 0
+                    and complete_author_match
+                    and expected_count >= complete_author_only_min_count
+                )
+                minimum_similarity = complete_author_min_similarity if complete_author_match else 0.92
+                similarity = SequenceMatcher(
+                    None,
+                    title_key(row.get("title")),
+                    title_key(candidate.get("title")),
+                ).ratio()
+                if (
+                    (
+                        similarity >= minimum_similarity
+                        or complete_author_only_match
+                        or complete_author_prefix_match
+                    )
+                    and author_overlap >= required_overlap
+                    and clean((candidate.get("identifiers") or {}).get("doi")).lower().startswith("10.1145/")
+                ):
+                    candidates.append((
+                        candidate,
+                        similarity,
+                        required_overlap,
+                        minimum_similarity,
+                        complete_author_only_match,
+                        complete_author_prefix_match,
+                    ))
+            if len(candidates) == 1:
+                match, similarity, required_overlap, minimum_similarity, complete_author_only_match, complete_author_prefix_match = candidates[0]
+                variant_audit = {
+                    "source": "official_title_variant_to_dblp_acm_doi",
+                    "official_title": clean(row.get("title")),
+                    "registered_title": clean(match.get("title")),
+                    "similarity": round(similarity, 6),
+                    "minimum_similarity": minimum_similarity,
+                    "required_author_overlap": required_overlap,
+                    "complete_author_only_match": complete_author_only_match,
+                    "complete_author_prefix_match": complete_author_prefix_match,
+                    "identity_gate": (
+                        "unique_complete_author_set_and_acm_doi"
+                        if complete_author_only_match else
+                        "title_prefix_complete_author_set_and_acm_doi"
+                        if complete_author_prefix_match else
+                        "unique_title_similarity_author_identity_and_acm_doi"
+                    ),
+                }
+            elif (
+                variant_author_identity == "normalized_multiset"
+                and complete_author_only_min_count > 0
+                and candidates
+                and all(item[4] for item in candidates)
+            ):
+                ranked = sorted(candidates, key=lambda item: item[1], reverse=True)
+                best = ranked[0]
+                runner_up_similarity = ranked[1][1] if len(ranked) > 1 else 0.0
+                if best[1] >= 0.60 and best[1] - runner_up_similarity >= 0.15:
+                    match, similarity, required_overlap, minimum_similarity, complete_author_only_match, complete_author_prefix_match = best
+                    variant_audit = {
+                        "source": "official_title_variant_to_dblp_acm_doi",
+                        "official_title": clean(row.get("title")),
+                        "registered_title": clean(match.get("title")),
+                        "similarity": round(similarity, 6),
+                        "minimum_similarity": minimum_similarity,
+                        "required_author_overlap": required_overlap,
+                        "complete_author_only_match": complete_author_only_match,
+                        "complete_author_prefix_match": complete_author_prefix_match,
+                        "identity_gate": "unique_complete_author_set_title_margin_and_acm_doi",
+                        "candidate_count_before_tiebreak": len(candidates),
+                        "runner_up_similarity": round(runner_up_similarity, 6),
+                    }
         if match:
+            if one_to_one_enrichment:
+                used_enrichment.add(enrichment_key(match))
             for key in ("authors", "url", "pdf_url", "abstract"):
                 if not row.get(key) and match.get(key):
                     row[key] = match[key]
             identifiers = row.setdefault("identifiers", {})
             identifiers.update({key: value for key, value in (match.get("identifiers") or {}).items() if value and not identifiers.get(key)})
-            row.setdefault("metadata", {}).update(match.get("metadata") or {})
+            metadata = row.setdefault("metadata", {})
+            for key, value in (match.get("metadata") or {}).items():
+                if value and not metadata.get(key):
+                    metadata[key] = value
+            if variant_audit is not None:
+                row["metadata"]["official_title_variant_match"] = variant_audit
         out.append(row)
     return out
 
 
 def sigir_official_catalog(year: int):
+    final_rows, final_receipts = _official_sigir_final_catalog(year)
+    if final_rows:
+        accepted_rows, accepted_receipts = _official_sigir_title_seed(year)
+        if accepted_rows:
+            final_rows = _merge_title_rows(final_rows, accepted_rows)
+        accepted_enrichment_receipts = []
+        for item in accepted_receipts:
+            audit = dict(item)
+            if "catalog_candidate_count" in audit:
+                audit["enrichment_candidate_count"] = audit.pop("catalog_candidate_count")
+            if "catalog_parsed_count" in audit:
+                audit["enrichment_parsed_count"] = audit.pop("catalog_parsed_count")
+            audit["role"] = "preliminary_title_and_author_enrichment"
+            accepted_enrichment_receipts.append(audit)
+        return final_rows, [*final_receipts, *accepted_enrichment_receipts]
+    if year == 2021:
+        rows, receipts = _official_sigir_title_seed(year)
+        if rows:
+            return rows, receipts
     rows, receipts = _official_sigir_program(year)
     if rows:
         return rows, receipts
@@ -1910,6 +2779,13 @@ def fetch_acm_venue(
     official_evidence_kind: str = "official_title_pool",
     official_candidate_count_field: str = "catalog_candidate_count",
     final_proof: str = "official_accepted_pool_merged_with_dblp_and_taste_indexed_abstract_enrichment",
+    historical_index_fallback: bool = False,
+    dblp_filename_prefix: str = "",
+    allow_official_title_variants: bool = False,
+    complete_author_min_similarity: float = 0.84,
+    complete_author_only_min_count: int = 0,
+    variant_author_identity: str = "set",
+    one_to_one_enrichment: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     venue_id = clean(spec.get("venue_id")).lower()
     venue = clean(venue_name)
@@ -1939,7 +2815,9 @@ def fetch_acm_venue(
                 },
             })
             return result_rows, details
-    urls, index_receipts = _dblp_year_xml_urls(venue_id, year, dblp_template)
+    urls, index_receipts = _dblp_year_xml_urls(
+        venue_id, year, dblp_template, filename_prefix=dblp_filename_prefix
+    )
     if official_catalog_fetcher is None:
         raise ValueError(f"{venue_id} must provide its own official catalog fetcher")
     official_rows, official_receipts = official_catalog_fetcher(year)
@@ -1995,7 +2873,15 @@ def fetch_acm_venue(
         official_keys = {title_key(row.get("title")) for row in official_rows}
         # The official directory defines the corpus. DBLP may enrich exact
         # matches but cannot silently append rows outside that directory.
-        rows = _merge_title_rows(official_rows, rows)
+        rows = _merge_title_rows(
+            official_rows,
+            rows,
+            allow_title_variants=allow_official_title_variants,
+            complete_author_min_similarity=complete_author_min_similarity,
+            complete_author_only_min_count=complete_author_only_min_count,
+            variant_author_identity=variant_author_identity,
+            one_to_one_enrichment=one_to_one_enrichment,
+        )
         for row in rows:
             row.setdefault("metadata", {})["official_title_pool_observed"] = (
                 title_key(row.get("title")) in official_keys
@@ -2023,6 +2909,35 @@ def fetch_acm_venue(
                 else "official_catalog_container"
             ),
         }
+    elif historical_index_fallback and rows:
+        # Closed historical conference sites are sometimes retired.  The
+        # published ACM DOI-bound DBLP proceedings index is then the only
+        # deterministic corpus locator; keep this opt-in and record it as
+        # historical evidence instead of silently treating an index as current
+        # official acceptance data.
+        index_candidate_count = len(rows)
+        rows = [
+            row for row in rows
+            if clean((row.get("identifiers") or {}).get("doi")).lower().startswith("10.1145/")
+        ]
+        if not rows:
+            raise IncompleteCatalogError(
+                f"{venue} {year} historical proceedings index exposes no ACM DOI-bound records"
+            )
+        for row in rows:
+            row.setdefault("metadata", {})["historical_proceedings_index"] = "dblp_acm_doi_bound"
+            set_track(row, "Proceedings", source="historical_dblp_acm_proceedings")
+        completion_evidence = {
+            "kind": "historical_acm_dblp_proceedings",
+            "channel": venue_id,
+            "year": year,
+            "observed_count": len(rows),
+            "source_candidate_count": len(rows),
+            "source_candidate_count_kind": "dblp_acm_doi_bound_proceedings",
+            "historical_index_candidate_count": index_candidate_count,
+            "excluded_non_acm_record_count": index_candidate_count - len(rows),
+        }
+        official_rows = rows
     else:
         raise IncompleteCatalogError(
             f"{venue} {year} has no structured official catalog evidence"
@@ -2039,7 +2954,7 @@ def fetch_acm_venue(
     _batch_semantic_scholar_enrich(
         rows,
         max_wait_seconds=45.0 if venue_id == "www" else 15.0,
-        accept_exact_doi_title_variants=venue_id == "www",
+        accept_exact_doi_title_variants=venue_id in {"cikm", "kdd", "sigir", "www"},
     )
     _batch_openaire_enrich(rows)
     chatpaper_stats = _chatpaper_enrich(rows, venue_id, venue, year)
@@ -2048,9 +2963,21 @@ def fetch_acm_venue(
     # five-title search so one conference cannot consume the anonymous
     # 60-request hourly allowance on records the venue page already contains.
     _batch_openaire_title_enrich(rows)
+    batch_arxiv_stats = _batch_remote_arxiv_enrich(rows)
     for row in rows:
         _save_acm_checkpoint(venue_id, year, row)
     _write_acm_progress(venue_id, year, rows, "batch_index_enrichment")
+    missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
+    # Earlier batch work may outlast a short anonymous-service cooldown. Retry
+    # only the remaining DOI-bound rows before starting costlier per-PDF work.
+    _batch_semantic_scholar_enrich(
+        missing_rows,
+        max_wait_seconds=45.0 if venue_id == "www" else 15.0,
+        accept_exact_doi_title_variants=venue_id in {"cikm", "kdd", "sigir", "www"},
+    )
+    for row in missing_rows:
+        _save_acm_checkpoint(venue_id, year, row)
+    _write_acm_progress(venue_id, year, rows, "batch_retry_enrichment")
     missing_rows = [row for row in rows if not abstract_is_real(row.get("abstract"))]
     # The shared ACM resolver handles a direct-service cooldown by continuing
     # through its exact-source viewer route.
@@ -2091,6 +3018,7 @@ def fetch_acm_venue(
             "translated_detail_attempted": 0,
             "translated_detail_abstracts_filled": 0,
             "official_not_found": 0,
+            "abstract_unavailable_verified": 0,
         }
         www_detail_stats["translated_detail_attempted"] = len(missing_rows)
         outcomes: dict[str, str] = {}
@@ -2146,6 +3074,11 @@ def fetch_acm_venue(
                 "nonpublished_program_exclusion_count": len(excluded_keys),
             })
         for row in rows:
+            if _mark_www_abstract_unavailable(row):
+                www_detail_stats["abstract_unavailable_verified"] += 1
+                _save_acm_checkpoint(venue_id, year, row)
+        _write_acm_progress(venue_id, year, rows, "www_acm_official_detail_enrichment")
+        for row in rows:
             doi = clean((row.get("identifiers") or {}).get("doi")).lower()
             if not doi.startswith("10.1145/"):
                 continue
@@ -2168,7 +3101,8 @@ def fetch_acm_venue(
         "checkpoint_mode": "per_paper_resumable",
         "catalog_completion_evidence": completion_evidence,
         "chatpaper_abstract_enrichment": chatpaper_stats,
-        "remote_arxiv_fallback_attempts": arxiv_attempts,
+        "batch_arxiv_abstract_enrichment": batch_arxiv_stats,
+        "remote_arxiv_fallback_attempts": batch_arxiv_stats["attempted"] + arxiv_attempts,
         "remote_arxiv_fallback_coverage": "all_remaining_rows",
     })
     if www_detail_stats is not None:
@@ -2176,7 +3110,4 @@ def fetch_acm_venue(
             "www_acm_official_detail_enrichment": www_detail_stats,
             "www_nonpublished_program_exclusions": www_publication_exclusions,
         })
-    stage_dir = _acm_stage_dir(venue_id, year)
-    if stage_dir.is_dir():
-        shutil.rmtree(stage_dir)
     return result_rows, details

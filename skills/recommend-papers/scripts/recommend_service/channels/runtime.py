@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -76,6 +75,31 @@ def abstract_is_real(value: Any) -> bool:
     return True
 
 
+def abstract_unavailable_verified(row: Any) -> bool:
+    """Accept an absent abstract only with structured official-source proof."""
+    if not isinstance(row, dict):
+        return False
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    evidence = metadata.get("abstract_unavailable_evidence")
+    return bool(
+        metadata.get("abstract_unavailable_verified") is True
+        and isinstance(evidence, dict)
+        and clean(evidence.get("source"))
+        and evidence.get("identity_verified") is True
+        and evidence.get("official_source_checked") is True
+    )
+
+
+def abstract_is_available_or_verified(row: Any) -> bool:
+    return bool(
+        isinstance(row, dict)
+        and (
+            abstract_is_real(row.get("abstract"))
+            or abstract_unavailable_verified(row)
+        )
+    )
+
+
 def metadata_field_present(row: dict[str, Any], field: str) -> bool:
     """Validate one declared channel field without percentage heuristics."""
     alternatives = [part.strip() for part in field.split("|") if part.strip()]
@@ -87,7 +111,7 @@ def metadata_field_present(row: dict[str, Any], field: str) -> bool:
                 break
             value = value.get(part)
         if alternative == "abstract":
-            present = abstract_is_real(value)
+            present = abstract_is_real(value) or abstract_unavailable_verified(row)
         elif alternative == "authors":
             present = isinstance(value, list) and bool([item for item in value if clean(item)])
         elif isinstance(value, (list, dict)):
@@ -230,7 +254,18 @@ def checkpointed_details(
     required_fields = tuple(spec.get("_channel_required_metadata_fields") or ())
     pending: list[tuple[dict[str, Any], Path, str]] = []
     restored = 0
+    partial_restored = 0
+    already_complete = 0
     for row in rows:
+        if (
+            abstract_is_available_or_verified(row)
+            and (
+                not required_fields
+                or required_metadata_audit([row], required_fields)["required_metadata_complete"]
+            )
+        ):
+            already_complete += 1
+            continue
         title_key = re.sub(r"[^a-z0-9]+", " ", clean(row.get("title")).lower()).strip()
         locator = clean(row.get("url") or row.get("pdf_url"))
         checkpoint_key = f"{title_key}|{locator}"
@@ -242,67 +277,84 @@ def checkpointed_details(
             isinstance(saved, dict)
             and payload.get("schema_version") == 1
             and clean(payload.get("checkpoint_key")) == checkpoint_key
-            and abstract_is_real(saved.get("abstract"))
+            and clean(saved.get("title")) == clean(row.get("title"))
         ):
-            catalog_row = dict(row)
             catalog_fields = {
                 key: row[key]
                 for key in ("track", "presentation_type", "categories")
                 if key in row
             }
             catalog_metadata = dict(row.get("metadata") or {})
-            row.update(saved)
-            saved_metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            for key in ("abstract", "authors", "published", "url", "pdf_url"):
+                if not row.get(key) and saved.get(key):
+                    row[key] = saved[key]
+            saved_identifiers = saved.get("identifiers") if isinstance(saved.get("identifiers"), dict) else {}
+            row_identifiers = row.get("identifiers") if isinstance(row.get("identifiers"), dict) else {}
+            row["identifiers"] = {**saved_identifiers, **row_identifiers}
+            saved_metadata = saved.get("metadata") if isinstance(saved.get("metadata"), dict) else {}
             row["metadata"] = {**saved_metadata, **catalog_metadata}
             row.update(catalog_fields)
             reusable = (
-                not required_fields
-                or required_metadata_audit([row], required_fields)["required_metadata_complete"]
-            )
-            if reusable:
-                row.setdefault("metadata", {})["detail_checkpoint_reused"] = True
-                restored += 1
-            else:
-                row.clear()
-                row.update(catalog_row)
-                pending.append((row, path, checkpoint_key))
-        else:
-            pending.append((row, path, checkpoint_key))
-
-    completed = 0
-    counter_lock = threading.Lock()
-
-    def one(item: tuple[dict[str, Any], Path, str]) -> None:
-        nonlocal completed
-        row, path, checkpoint_key = item
-        try:
-            enrich(row)
-            complete = (
-                abstract_is_real(row.get("abstract"))
+                abstract_is_available_or_verified(row)
                 and (
                     not required_fields
                     or required_metadata_audit([row], required_fields)["required_metadata_complete"]
                 )
             )
-            if complete:
-                write_json(path, {
-                    "schema_version": 1,
-                    "checkpoint_key": checkpoint_key,
-                    "paper": row,
-                })
+            if reusable:
+                row.setdefault("metadata", {})["detail_checkpoint_reused"] = True
+                restored += 1
+            else:
+                row.setdefault("metadata", {})["partial_detail_checkpoint_reused"] = True
+                partial_restored += 1
+                pending.append((row, path, checkpoint_key))
+        else:
+            pending.append((row, path, checkpoint_key))
+
+    completed = 0
+    partial_saved = 0
+    counter_lock = threading.Lock()
+
+    def one(item: tuple[dict[str, Any], Path, str]) -> None:
+        nonlocal completed, partial_saved
+        row, path, checkpoint_key = item
+        try:
+            enrich(row)
         except Exception as exc:
             row.setdefault("metadata", {})["detail_error"] = (
                 f"{type(exc).__name__}: {str(exc)[:300]}"
             )
+        complete = (
+            abstract_is_available_or_verified(row)
+            and (
+                not required_fields
+                or required_metadata_audit([row], required_fields)["required_metadata_complete"]
+            )
+        )
+        if clean(row.get("title")):
+            write_json(path, {
+                "schema_version": 1,
+                "checkpoint_key": checkpoint_key,
+                "complete": complete,
+                "paper": row,
+            })
         with counter_lock:
             completed += 1
+            partial_saved += int(not complete)
 
     if pending:
         with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(pending)))) as pool:
             futures = [pool.submit(one, item) for item in pending]
             for future in as_completed(futures):
                 future.result()
-    return {"restored": restored, "attempted": len(pending), "completed": completed}
+    return {
+        "restored": restored,
+        "already_complete": already_complete,
+        "partial_restored": partial_restored,
+        "attempted": len(pending),
+        "completed": completed,
+        "partial_saved": partial_saved,
+    }
 
 
 def finish(
@@ -331,7 +383,7 @@ def finish(
     invalid = [
         clean(row.get("title"))
         for row in rows
-        if not abstract_is_real(row.get("abstract"))
+        if not abstract_is_available_or_verified(row)
     ]
     if invalid or discovered != len(rows):
         raise IncompleteCatalogError(
@@ -350,8 +402,8 @@ def finish(
         "status": "complete", "complete_catalog": True, "exhausted": True,
         "truncated": False, "exhaustion_proof": proof, "adapter": adapter,
         "count": len(rows), "discovered_count": discovered, "requests": requests,
+        "official_abstract_unavailable_count": sum(
+            abstract_unavailable_verified(row) for row in rows
+        ),
     }
-    stage_dir = _detail_stage_dir(spec, adapter)
-    if stage_dir.is_dir():
-        shutil.rmtree(stage_dir)
     return rows, result

@@ -121,6 +121,20 @@ def _title_search_query(paper: dict[str, Any]) -> str:
     return " OR ".join(dict.fromkeys(clauses))
 
 
+def _title_search_queries(paper: dict[str, Any]) -> list[tuple[str, str]]:
+    title = clean(paper.get("title"))
+    identifiers = paper.get("identifiers") if isinstance(paper.get("identifiers"), dict) else {}
+    doi = _doi(identifiers.get("doi") or paper.get("doi"))
+    strict = [f'ti:"{_quoted_query(title)}"']
+    if doi:
+        strict.append(f'all:"{_quoted_query(doi)}"')
+    queries = [("exact_title_or_doi", " OR ".join(strict))]
+    expanded = _title_search_query(paper)
+    if expanded != queries[0][1]:
+        queries.append(("title_doi_anchor_authors", expanded))
+    return queries
+
+
 def _candidate_identity_evidence(
     paper: dict[str, Any],
     candidate: dict[str, Any],
@@ -175,6 +189,106 @@ def _candidate_identity_evidence(
     }
 
 
+def _best_candidate(
+    paper: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    ranked = []
+    for candidate in candidates:
+        evidence = _candidate_identity_evidence(paper, candidate)
+        if evidence["accepted"]:
+            rank = {"exact_doi": 3, "exact_title_authors": 2, "abstract_authors": 1}[evidence["match"]]
+            ranked.append((rank, evidence, candidate))
+    if not ranked:
+        return None, None
+    _rank, evidence, candidate = max(
+        ranked,
+        key=lambda item: (
+            item[0],
+            item[1]["abstract_token_coverage"],
+            item[1]["author_family_coverage"],
+        ),
+    )
+    return candidate, evidence
+
+
+def exact_title_matches(
+    papers: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any] | None, dict[str, Any]]]:
+    """Resolve exact-title conference matches in bounded official API batches."""
+    results: list[tuple[dict[str, Any] | None, dict[str, Any]]] = [
+        (None, {"kind": "arxiv_title_lookup", "status": "skipped_missing_title"})
+        for _paper in papers
+    ]
+    pending = [
+        (index, paper, f'ti:"{_quoted_query(paper.get("title"))}"')
+        for index, paper in enumerate(papers)
+        if clean(paper.get("title"))
+    ]
+    batches: list[list[tuple[int, dict[str, Any], str]]] = []
+    for item in pending:
+        if not batches or len(batches[-1]) >= 10 or sum(len(row[2]) for row in batches[-1]) + len(item[2]) > 3000:
+            batches.append([])
+        batches[-1].append(item)
+    for batch in batches:
+        remaining = cooldown_remaining("arxiv")
+        if remaining > 75:
+            for index, _paper, _query in batch:
+                results[index] = (None, {
+                    "kind": "arxiv_title_lookup",
+                    "status": "skipped_cooldown",
+                    "strategy": "batched_exact_titles",
+                    "cooldown_remaining_seconds": round(remaining, 3),
+                })
+            continue
+        search_query = " OR ".join(item[2] for item in batch)
+        try:
+            with bounded_request_policy(max_attempts=2, max_wait_seconds=75.0, wall_timeout_seconds=120.0):
+                response = get(
+                    "https://export.arxiv.org/api/query",
+                    params={
+                        "search_query": search_query,
+                        "start": 0,
+                        "max_results": min(100, len(batch) * 6),
+                        "sortBy": "relevance",
+                        "sortOrder": "descending",
+                    },
+                    timeout=45,
+                )
+            batch_receipt = {
+                "kind": "arxiv_title_lookup",
+                "strategy": "batched_exact_titles",
+                "batch_size": len(batch),
+                **receipt(response),
+            }
+            candidates = parse_atom_entries(ET.fromstring(response.content)) if response.ok else []
+            batch_receipt["candidate_count"] = len(candidates)
+            for index, paper, _query in batch:
+                candidate, evidence = _best_candidate(paper, candidates)
+                lookup = dict(batch_receipt)
+                if candidate is None or evidence is None:
+                    lookup["match"] = "none"
+                    results[index] = (None, lookup)
+                    continue
+                observed_ids = candidate.get("identifiers") if isinstance(candidate.get("identifiers"), dict) else {}
+                lookup.update({
+                    **{key: value for key, value in evidence.items() if key != "accepted"},
+                    "identity_matched": True,
+                    "arxiv_versioned_id": clean(observed_ids.get("arxiv_versioned_id")),
+                })
+                results[index] = (candidate, lookup)
+        except Exception as exc:
+            for index, _paper, _query in batch:
+                results[index] = (None, {
+                    "kind": "arxiv_title_lookup",
+                    "status": "error",
+                    "strategy": "batched_exact_titles",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc)[:500],
+                })
+    return results
+
+
 def exact_title_match(paper: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Resolve a conference paper to one strongly identified versioned arXiv row."""
     title = clean(paper.get("title"))
@@ -189,51 +303,46 @@ def exact_title_match(paper: dict[str, Any]) -> tuple[dict[str, Any] | None, dic
             "cooldown_remaining_seconds": round(remaining, 3),
         }
     try:
-        search_query = _title_search_query(paper)
-        with bounded_request_policy(
-            max_attempts=2,
-            max_wait_seconds=15.0,
-            wall_timeout_seconds=45.0,
-        ):
-            response = get(
-                "https://export.arxiv.org/api/query",
-                params={
-                    "search_query": search_query,
-                    "start": 0,
-                    "max_results": 20,
-                    "sortBy": "relevance",
-                    "sortOrder": "descending",
-                },
-                timeout=45,
-            )
-        lookup.update(receipt(response))
-        lookup["strategy"] = "title_doi_anchor_authors"
-        if not response.ok:
-            return None, lookup
-        candidates = parse_atom_entries(ET.fromstring(response.content))
-        lookup["candidate_count"] = len(candidates)
-        ranked = []
-        for candidate in candidates:
-            evidence = _candidate_identity_evidence(paper, candidate)
-            if evidence["accepted"]:
-                rank = {"exact_doi": 3, "exact_title_authors": 2, "abstract_authors": 1}[evidence["match"]]
-                ranked.append((rank, evidence, candidate))
-        if ranked:
-            _rank, evidence, candidate = max(
-                ranked,
-                key=lambda item: (
-                    item[0],
-                    item[1]["abstract_token_coverage"],
-                    item[1]["author_family_coverage"],
-                ),
-            )
+        query_attempts = []
+        for strategy, search_query in _title_search_queries(paper):
+            with bounded_request_policy(
+                max_attempts=2,
+                max_wait_seconds=75.0,
+                wall_timeout_seconds=120.0,
+            ):
+                response = get(
+                    "https://export.arxiv.org/api/query",
+                    params={
+                        "search_query": search_query,
+                        "start": 0,
+                        "max_results": 20,
+                        "sortBy": "relevance",
+                        "sortOrder": "descending",
+                    },
+                    timeout=45,
+                )
+            attempt = {"strategy": strategy, **receipt(response)}
+            if not response.ok:
+                query_attempts.append(attempt)
+                continue
+            candidates = parse_atom_entries(ET.fromstring(response.content))
+            attempt["candidate_count"] = len(candidates)
+            query_attempts.append(attempt)
+            candidate, evidence = _best_candidate(paper, candidates)
+            if candidate is None or evidence is None:
+                continue
             observed_ids = candidate.get("identifiers") if isinstance(candidate.get("identifiers"), dict) else {}
             lookup.update({
+                **attempt,
                 **{key: value for key, value in evidence.items() if key != "accepted"},
+                "query_attempts": query_attempts,
                 "identity_matched": True,
                 "arxiv_versioned_id": clean(observed_ids.get("arxiv_versioned_id")),
             })
             return candidate, lookup
+        lookup["query_attempts"] = query_attempts
+        if query_attempts:
+            lookup.update(query_attempts[-1])
         lookup["match"] = "none"
         return None, lookup
     except Exception as exc:

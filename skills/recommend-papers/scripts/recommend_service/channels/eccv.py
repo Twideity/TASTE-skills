@@ -31,29 +31,49 @@ def _marker(text):
 def _detail(row):
     r=response(row["url"],timeout=30); s=BeautifulSoup(r.text,"html.parser")
     meta=s.find("meta",attrs={"name":"citation_abstract"}); row["abstract"]=clean(meta.get("content")) if meta else _marker(s.get_text("\n",strip=True))
-    row["authors"]=metadata_authors(s)
+    authors=metadata_authors(s)
+    if authors and any(clean(author).lower() not in {"xxx","anonymous","unknown"} for author in authors): row["authors"]=authors
     row["pdf_url"]=metadata_pdf(s,r.url) or row.get("pdf_url","")
     if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_eccv_pdf")
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 def fetch_metadata(spec):
     year=int(spec["years"][0])
     if year%2: raise ValueError("ECCV is held in even-numbered years")
-    list_url=f"https://eccv.ecva.net/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ECCV",year=year,not_found_is_authoritative=True); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set()
+    list_url=f"https://eccv.ecva.net/virtual/{year}/papers.html"; adapter="eccv_virtual"
+    try:r=catalog_response(list_url,label="ECCV",year=year,not_found_is_authoritative=True)
+    except AuthoritativeEmptyCatalog:
+        list_url="https://www.ecva.net/papers.php"; r=response(list_url,timeout=120); adapter="eccv_static_index"
+    s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set()
     candidate_urls={urljoin(list_url,str(a.get("href") or "")) for a in s.find_all("a",href=True) if "/poster/" in urlparse(urljoin(list_url,str(a.get("href") or ""))).path or "/paper/" in urlparse(urljoin(list_url,str(a.get("href") or ""))).path}
+    if adapter=="eccv_static_index":
+        marker=f"/papers/eccv_{year}/papers_ECCV/html/".lower()
+        candidate_urls={urljoin(list_url,str(a.get("href") or "")) for a in s.find_all("a",href=True) if marker in urlparse(urljoin(list_url,str(a.get("href") or ""))).path.lower()}
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
         path=urlparse(url).path
-        if not ("/poster/" in path or "/paper/" in path) or url in seen:continue
+        if url not in candidate_urls or url in seen:continue
         seen.add(url)
         if not looks_like_title(title):continue
-        row={"title":title,"abstract":"","authors":[],"published":"","year":year,"url":url,"pdf_url":"","venue":"ECCV","categories":["Main Conference"],"identifiers":{},"metadata":{"official_index":list_url,"ecva_collection":f"ECCV{year}"}}
-        set_track(row,"Main Conference",source="ecva_virtual_papers_collection")
+        authors=[]; pdf_url=""; doi=""
+        if adapter=="eccv_static_index":
+            container=a.find_parent("dt"); authors_node=container.find_next_sibling("dd") if container else None; links_node=authors_node.find_next_sibling("dd") if authors_node else None
+            authors=[clean(value) for value in re.split(r"\s*,\s*",authors_node.get_text(" ",strip=True) if authors_node else "") if clean(value)]
+            for link in links_node.find_all("a",href=True) if links_node else []:
+                target=urljoin(list_url,str(link.get("href") or "")); label=clean(link.get_text(" ",strip=True)).lower()
+                if label=="pdf":pdf_url=target
+                match=re.search(r"10\.1007/[^\s?#]+",target,re.I)
+                if match:
+                    candidate=match.group(0)
+                    if not re.fullmatch(r"10\.1007/978-[^/]+",candidate,re.I):doi=candidate
+        row={"title":title,"abstract":"","authors":authors,"published":"","year":year,"url":url,"pdf_url":pdf_url,"venue":"ECCV","categories":["Main Conference"],"identifiers":{"doi":doi},"metadata":{"official_index":list_url,"ecva_collection":f"ECCV{year}"}}
+        set_track(row,"Main Conference",source="ecva_static_papers_collection" if adapter=="eccv_static_index" else "ecva_virtual_papers_collection")
         rows.append(row)
     page_title=clean(s.title.get_text(" ",strip=True) if s.title else "")
     if not candidate_urls and page_title.lower()==f"eccv {year} papers".lower():
         raise AuthoritativeEmptyCatalog(f"ECCV official {year} papers directory is published but empty")
-    checkpointed_details(spec,rows,adapter="eccv_virtual",enrich=_detail,workers=worker_count(spec,16))
-    return finish(spec,rows,adapter="eccv_virtual",requests=[receipt(r)],proof="official_ecva_index_exhausted_and_all_details_enriched",discovered_count=len(candidate_urls))
+    if not candidate_urls and adapter=="eccv_static_index":raise AuthoritativeEmptyCatalog(f"ECCV official index has no {year} papers")
+    checkpointed_details(spec,rows,adapter=adapter,enrich=_detail,workers=worker_count(spec,16))
+    return finish(spec,rows,adapter=adapter,requests=[receipt(r)],proof="official_ecva_index_exhausted_and_all_details_enriched",discovered_count=len(candidate_urls))
 def _static_pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"eccv_ecva_pdf",SOURCE)
     for year,pid,page_year in re.findall(r"ecva\.net/papers/eccv_(\d{4})/papers_ECCV/html/(\d+)_ECCV_(\d{4})_paper\.php",values_blob(paper),re.I):
@@ -81,6 +101,6 @@ CHANNEL=conference_channel(
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
     fulltext_schema=4,
-    owner_hosts=("ecva.net",),accepted_adapters=("eccv_virtual",),
+    owner_hosts=("ecva.net",),accepted_adapters=("eccv_virtual","eccv_static_index"),
     edition_year_parity=0,
 )

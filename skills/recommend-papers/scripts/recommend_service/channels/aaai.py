@@ -16,7 +16,15 @@ REQUIRED_METADATA_FIELDS=(*CONFERENCE_METADATA_FIELDS,)
 FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openalex_doi","unpaywall_doi","semantic_scholar_title","hal_title","arxiv_title")
 FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 
-def _key(v): return re.sub(r"[^a-z0-9]+"," ",clean(v).lower()).strip()
+def _cache_year_validator(payload,source):
+    years=source.get("years") or []; expected=f"{int(years[0]) % 100:02d}" if len(years)==1 else ""
+    invalid=[]
+    for row in payload.get("papers") or []:
+        metadata=row.get("metadata") if isinstance(row,dict) and isinstance(row.get("metadata"),dict) else {}
+        label=clean(metadata.get("aaai_issue")); codes={match.group(1) for match in re.finditer(r"\b(?:AAAI|IAAI|EAAI)-(\d{2})\b",label,re.I)}
+        if not expected or codes != {expected}:invalid.append(label or clean(row.get("title")))
+    return not invalid,{"expected_issue_year":expected,"wrong_issue_year_count":len(invalid),"wrong_issue_year_examples":invalid[:5]}
+
 def _issues(year):
     archive="https://ojs.aaai.org/index.php/AAAI/issue/archive"; links=[]; receipts=[]; next_url=archive; seen_pages=set(); issue_candidates=0
     while next_url and next_url not in seen_pages:
@@ -28,7 +36,10 @@ def _issues(year):
             if not a: continue
             label=clean(a.get_text(" ",strip=True)); context=clean(summary.get_text(" ",strip=True))
             short_year=f"{year % 100:02d}"
-            if str(year) not in context and not re.search(rf"\b(?:AAAI|IAAI|EAAI)-{short_year}\b",f"{label} {context}",re.I): continue
+            label_codes={match.group(1) for match in re.finditer(r"\b(?:AAAI|IAAI|EAAI)-(\d{2})\b",label,re.I)}
+            conference_codes=label_codes or {match.group(1) for match in re.finditer(r"\b(?:AAAI|IAAI|EAAI)-(\d{2})\b",context,re.I)}
+            if conference_codes and conference_codes != {short_year}:continue
+            if not conference_codes and str(year) not in label:continue
             pair=(label,urljoin(r.url,str(a.get("href"))))
             if pair not in links: links.append(pair); found+=1
         if links and not found: break
@@ -58,13 +69,13 @@ def fetch_metadata(spec):
         articles=s.select(".obj_article_summary"); discovered_count+=len(articles)
         for article in articles:
             a=article.select_one("h3.title a[href], .title a[href]"); title=clean(a.get_text(" ",strip=True) if a else ""); detail=urljoin(url,str(a.get("href"))) if a else ""
-            if not looks_like_title(title) or _key(title) in seen: continue
+            if not looks_like_title(title) or not detail or detail in seen: continue
             section=article.find_parent("div",class_="section")
             heading=section.select_one("h2") if section else None
             track=clean(heading.get_text(" ",strip=True) if heading else "")
             if not track:
                 raise IncompleteCatalogError(f"AAAI {year} article has no official section track: {detail}")
-            seen.add(_key(title)); authors_node=article.select_one(".authors"); authors=[clean(value) for value in re.split(r"\s*,\s*",authors_node.get_text(" ",strip=True) if authors_node else "") if clean(value)]
+            seen.add(detail); authors_node=article.select_one(".authors"); authors=[clean(value) for value in re.split(r"\s*,\s*",authors_node.get_text(" ",strip=True) if authors_node else "") if clean(value)]
             row={"title":title,"abstract":"","authors":authors,"published":"","year":year,"url":detail,"pdf_url":"","venue":"AAAI","categories":[track],"identifiers":{},"metadata":{"aaai_issue":label,"official_issue_url":url}}
             set_track(row,track,source="aaai_ojs_article_section")
             rows.append(row)
@@ -80,5 +91,6 @@ CHANNEL=conference_channel(
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
     fulltext_schema=4,
+    metadata_cache_extra_validator=_cache_year_validator,
     owner_hosts=("ojs.aaai.org","aaai.org"),
 )

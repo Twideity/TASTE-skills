@@ -9,7 +9,12 @@ from typing import Any
 
 from .fulltext import acquire_many
 from .metadata import clean, deduplicate, fetch_source, paper_identity, validate_plan
-from .channels.runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError
+from .channels.runtime import (
+    AuthoritativeEmptyCatalog,
+    IncompleteCatalogError,
+    abstract_is_available_or_verified,
+    abstract_unavailable_verified,
+)
 from .reading_artifacts import READ_CONTRACT_VERSION
 from .storage import now_iso, read_json, require_run, run_lock, stable_hash, update_run, write_json, write_text
 
@@ -65,7 +70,7 @@ def _source_field_coverage(papers: list[dict[str, Any]]) -> dict[str, Any]:
     counts = {
         "title": sum(bool(clean(item.get("title"))) for item in papers),
         "authors": sum(bool(item.get("authors")) for item in papers),
-        "abstract": sum(bool(clean(item.get("abstract"))) for item in papers),
+        "abstract": sum(abstract_is_available_or_verified(item) for item in papers),
         "url": sum(bool(clean(item.get("url"))) for item in papers),
         "pdf_url": sum(bool(clean(item.get("pdf_url"))) for item in papers),
     }
@@ -73,6 +78,9 @@ def _source_field_coverage(papers: list[dict[str, Any]]) -> dict[str, Any]:
         "record_count": total,
         **{f"{field}_count": count for field, count in counts.items()},
         **{f"{field}_coverage": round(count / total, 6) if total else 0.0 for field, count in counts.items()},
+        "official_abstract_unavailable_count": sum(
+            abstract_unavailable_verified(item) for item in papers
+        ),
     }
 
 
@@ -447,6 +455,7 @@ def _run_fulltext_locked(directory: Path, workers: int) -> dict[str, Any]:
             "requested": requested,
             "completed": requested,
             "ready": ready,
+            "full_text_ready": ready,
             "fulltext_history_entries": invocation_index + 1,
         },
         warnings=[] if ready == requested else [f"Full text unavailable for {requested - ready} papers"],

@@ -49,7 +49,7 @@ def _author_key(authors: list[str], *, family_names: bool = False) -> tuple[str,
 def _track_from_url(url: str) -> str:
     match = re.search(r"-Abstract-([^/]+)\.html(?:$|[?#])", url)
     if not match:
-        return ""
+        return "Conference" if re.search(r"/paper_files/paper/2021/hash/[A-Za-z0-9]+-Abstract\.html(?:$|[?#])",url) else ""
     token = match.group(1)
     return {
         "Conference": "Conference",
@@ -110,10 +110,18 @@ def _official_poster_events(year: int) -> tuple[list[dict[str, Any]], dict[str, 
     events = [
         event for event in results
         if isinstance(event, dict)
-        and re.fullmatch(
-            rf"/virtual/{year}/poster/\d+/?",
-            urlparse(clean(event.get("virtualsite_url"))).path,
-            re.I,
+        and (
+            re.fullmatch(
+                rf"/virtual/{year}/poster/\d+/?",
+                urlparse(clean(event.get("virtualsite_url"))).path,
+                re.I,
+            )
+            or (
+                year == 2021
+                and clean(event.get("eventtype")).lower() == "poster"
+                and clean(event.get("sourceurl"))
+                == "https://openreview.net/group?id=NeurIPS.cc/2021/Conference"
+            )
         )
     ]
     event_ids = [clean(event.get("id")) for event in events]
@@ -231,7 +239,8 @@ def fetch_metadata(spec):
     for anchor in soup.find_all("a", href=True):
         href = str(anchor.get("href") or "")
         title = clean(anchor.get_text(" ", strip=True))
-        if "-Abstract-" not in href or not href.endswith(".html"):
+        old_conference_url=year==2021 and href.endswith("-Abstract.html")
+        if ("-Abstract-" not in href and not old_conference_url) or not href.endswith(".html"):
             continue
         detail_url = urljoin(list_response.url, href)
         if detail_url in discovered:

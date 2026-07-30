@@ -16,9 +16,12 @@ def fetch_metadata(spec):
     owned=dict(spec,venue_id=ID)
     return fetch_acm_venue(
         owned,venue_name="SIGIR",dblp_template="https://dblp.org/db/conf/sigir/sigir{year}.xml",
-        official_catalog_fetcher=sigir_official_catalog,official_route_count=3,
+        official_catalog_fetcher=sigir_official_catalog,official_route_count=5,
         official_evidence_kind="official_program_or_accepted_catalog",
         final_proof="official_sigir_program_or_accepted_catalog_exhausted_with_exact_identity_enrichment",
+        allow_official_title_variants=True,complete_author_min_similarity=0.65,
+        complete_author_only_min_count=3,variant_author_identity="normalized_multiset",
+        one_to_one_enrichment=True,
     )
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"sigir_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; doi=clean(ids.get("doi"))

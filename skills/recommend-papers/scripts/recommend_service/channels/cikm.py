@@ -18,6 +18,8 @@ def fetch_metadata(spec):
         owned,venue_name="CIKM",dblp_template="https://dblp.org/db/conf/cikm/cikm{year}.xml",
         official_catalog_fetcher=cikm_official_catalog,complete_catalog_fetcher=cikm_complete_catalog,
         official_route_count=3,retain_official_route_errors=True,
+        historical_index_fallback=True,
+        final_proof="historical_acm_dblp_proceedings_merged_with_taste_indexed_abstract_enrichment",
     )
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"cikm_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; doi=clean(ids.get("doi"))
@@ -33,5 +35,5 @@ CHANNEL=conference_channel(
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
     fulltext_schema=4,
     owner_hosts=("cikm.org",),
-    completion_evidence_kinds=("official_embedded_abstract_proceedings","official_title_pool"),
+    completion_evidence_kinds=("official_embedded_abstract_proceedings","official_title_pool","historical_acm_dblp_proceedings"),
 )

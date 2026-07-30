@@ -28,6 +28,7 @@ def _track_from_source(source_url):
         return {"Conference":"Conference","Position_Paper_Track":"Position Paper Track"}.get(token,clean(token.replace("_"," ")))
     if source.upper().startswith("TMLR-"):return "TMLR"
     if source.upper().startswith("ANN-STATS-"):return "ANN-STATS"
+    if re.fullmatch(r"https?://cmt3\.research\.microsoft\.com/api/odata/icml\d+/?",source,re.I):return "Conference"
     match=re.search(r"/JmlrOrg/(v\d+)$",source,re.I)
     if match:return f"JMLR {match.group(1)}"
     return ""
@@ -39,11 +40,16 @@ def _official_events(year,list_url):
     if not isinstance(events,list) or not events:
         raise IncompleteCatalogError(f"ICML {year} official presentation JSON has no results")
     poster_path=re.compile(rf"/virtual/{year}/poster/[^/]+",re.I)
-    poster_events=[
-        item for item in events
-        if isinstance(item,dict)
-        and poster_path.fullmatch(_url_key(urljoin(list_url,clean(item.get("virtualsite_url")))))
-    ]
+    poster_events=[]
+    for raw_item in events:
+        if not isinstance(raw_item,dict):continue
+        item=dict(raw_item)
+        event_type=clean(item.get("event_type") or item.get("eventtype")).lower()
+        virtualsite_url=clean(item.get("virtualsite_url"))
+        if year==2021 and not virtualsite_url and event_type=="poster" and clean(item.get("id")):
+            virtualsite_url=f"/virtual/{year}/poster/{item['id']}"
+            item["virtualsite_url"]=virtualsite_url
+        if poster_path.fullmatch(_url_key(urljoin(list_url,virtualsite_url))):poster_events.append(item)
     if not poster_events:
         raise IncompleteCatalogError(f"ICML {year} official presentation JSON has no poster-base events")
     by_id={str(item.get("id")):item for item in poster_events if clean(item.get("id"))}
@@ -52,7 +58,7 @@ def _official_events(year,list_url):
     for item in poster_events:
         by_title.setdefault(_title_key(item.get("name")),[]).append(item)
     def presentation_type(item):
-        value=clean(item.get("event_type") or item.get("eventtype")).lower()
+        value=clean(f"{item.get('event_type') or item.get('eventtype')} {item.get('decision')}").lower()
         if "oral" in value:return "oral"
         if "spotlight" in value or "highlight" in value:return "spotlight"
         return "poster"
@@ -113,7 +119,7 @@ def _detail(row):
 def fetch_metadata(spec):
     year=int(spec["years"][0]); list_url=f"https://icml.cc/virtual/{year}/papers.html"; r=catalog_response(list_url,label="ICML",year=year,timeout=90,not_found_is_authoritative=True)
     poster_events,events_by_url,events_by_title,presentations,presentation_sources,events_receipt=_official_events(year,list_url)
-    s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set(); matched_event_ids=set()
+    s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set(); discovered=set(); matched_event_ids=set(); duplicate_aliases=[]
     paper_path=re.compile(rf"/virtual/{year}/(?:poster|oral|paper|spotlight)/[^/]+",re.I)
     for a in s.find_all("a",href=True):
         href=str(a.get("href") or ""); title=clean(a.get_text(" ",strip=True)); url=urljoin(list_url,href)
@@ -126,10 +132,16 @@ def fetch_metadata(spec):
             event=candidates[0] if len(candidates)==1 else None
         if event is None:
             raise IncompleteCatalogError(f"ICML {year} virtual paper has no unique official event record: {title}")
-        event_id=str(event.get("id")); matched_event_ids.add(event_id); source_url=clean(event.get("sourceurl")); track=_track_from_source(source_url)
+        event_id=str(event.get("id"))
+        if event_id in matched_event_ids:
+            duplicate_aliases.append({"title":title,"url":url,"event_id":event_id})
+            continue
+        matched_event_ids.add(event_id); source_url=clean(event.get("sourceurl")); track=_track_from_source(source_url) or ("Conference" if year==2021 else "")
         paper_url=clean(event.get("paper_url") or event.get("paperurl")); paper_pdf_url=clean(event.get("paper_pdf_url") or event.get("paperpdfurl"))
         openreview_match=re.search(r"openreview\.net/(?:forum|pdf)\?id=([A-Za-z0-9_-]+)",f"{paper_url} {paper_pdf_url}",re.I)
-        row={"title":title,"abstract":"","authors":[],"published":"","year":year,"url":url,"pdf_url":paper_pdf_url,"venue":"ICML","categories":[clean(event.get("topic"))] if clean(event.get("topic")) else [],"identifiers":{"openreview_id":openreview_match.group(1) if openreview_match else ""},"metadata":{"official_index":list_url,"icml_event_id":event_id,"icml_source_url":source_url,"official_paper_url":paper_url,"official_paper_pdf_url":paper_pdf_url,"decision":clean(event.get("decision")),"related_event_ids":event.get("related_events_ids") or []}}
+        event_authors=event.get("authors") if isinstance(event.get("authors"),list) else []
+        authors=[clean(item.get("fullname") if isinstance(item,dict) else item) for item in event_authors]
+        row={"title":title,"abstract":clean(event.get("abstract")),"authors":[name for name in authors if name],"published":"","year":year,"url":url,"pdf_url":paper_pdf_url,"venue":"ICML","categories":[clean(event.get("topic"))] if clean(event.get("topic")) else [],"identifiers":{"openreview_id":openreview_match.group(1) if openreview_match else ""},"metadata":{"official_index":list_url,"icml_event_id":event_id,"icml_source_url":source_url,"official_paper_url":paper_url,"official_paper_pdf_url":paper_pdf_url,"decision":clean(event.get("decision")),"related_event_ids":event.get("related_events_ids") or []}}
         if not set_track(row,track,source="icml_official_event_sourceurl"):
             raise IncompleteCatalogError(f"ICML {year} event has an unknown official source track: {source_url}")
         set_presentation_type(row,presentations.get(event_id),source=presentation_sources.get(event_id))
@@ -141,7 +153,11 @@ def fetch_metadata(spec):
             f"events={len(poster_events)}, matched={len(matched_event_ids)}, examples={missing[:5]}"
         )
     checkpointed_details(spec,rows,adapter="icml_official_virtual",enrich=_detail,workers=worker_count(spec,16))
-    return finish(spec,rows,adapter="icml_official_virtual",requests=[receipt(r),events_receipt],proof="official_icml_virtual_index_and_event_catalog_exhausted_and_all_details_enriched",discovered_count=len(discovered))
+    result,details=finish(spec,rows,adapter="icml_official_virtual",requests=[receipt(r),events_receipt],proof="official_icml_virtual_index_and_event_catalog_exhausted_and_all_details_enriched",discovered_count=len(rows))
+    if duplicate_aliases:
+        details["official_duplicate_virtual_aliases"]=duplicate_aliases
+        details["official_index_candidate_count"]=len(discovered)
+    return result,details
 
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"icml_official_pdf",SOURCE)

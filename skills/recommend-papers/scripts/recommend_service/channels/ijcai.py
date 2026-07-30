@@ -10,7 +10,7 @@ from .base import CONFERENCE_METADATA_FIELDS
 from .acm_shared import exact_identity_enrich
 from .fulltext_common import identity_validator
 from .registration import conference_channel
-from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, clean, finish, looks_like_title, response, set_track, worker_count
+from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, abstract_is_real, clean, finish, response, set_track, worker_count
 from .shared import explicit_pdf, official_pdf_abstract, values_blob
 from ..http import get, receipt
 from ..storage import DATA_ROOT, read_json, write_json
@@ -24,23 +24,41 @@ def _key(v):return re.sub(r"[^a-z0-9]+"," ",clean(v).lower()).strip()
 def _checkpoint(year:int,row:dict[str,Any])->Path:
     digest=hashlib.sha256(_key(row.get("title")).encode()).hexdigest()
     return DATA_ROOT/"state"/"venue-staging"/ID/str(year)/"ijcai_proceedings"/f"{digest}.json"
+def _extended_abstract_enrich(row:dict[str,Any])->None:
+    title=clean(row.get("title")); base=re.sub(r"\s*\(extended abstract\)\s*$","",title,flags=re.I)
+    if base==title:return
+    identifiers=row.get("identifiers") if isinstance(row.get("identifiers"),dict) else {}
+    candidate={**row,"title":base,"abstract":"","identifiers":{key:value for key,value in identifiers.items() if key!="doi"},"metadata":{}}
+    exact_identity_enrich(candidate)
+    attempts=(candidate.get("metadata") or {}).get("indexed_enrichment") or []
+    row.setdefault("metadata",{})["extended_abstract_enrichment"]={"matched_title":base,"abstract_found":abstract_is_real(candidate.get("abstract")),"attempts":attempts}
+    if abstract_is_real(candidate.get("abstract")):
+        row["abstract"]=clean(candidate.get("abstract")); row["metadata"]["abstract_source"]="exact_title_without_extended_abstract_suffix"
 def _enrich(year:int,row:dict[str,Any])->None:
     path=_checkpoint(year,row); saved=read_json(path,{})
     paper=saved.get("paper") if isinstance(saved,dict) else None
-    if isinstance(paper,dict) and saved.get("schema_version")==1 and saved.get("year")==year and saved.get("title_key")==_key(row.get("title")) and _key(paper.get("title"))==_key(row.get("title")) and clean(paper.get("year"))==str(year) and abstract_is_real(paper.get("abstract")):
+    if isinstance(paper,dict) and saved.get("schema_version")==1 and saved.get("year")==year and saved.get("title_key")==_key(row.get("title")) and _key(paper.get("title"))==_key(row.get("title")) and clean(paper.get("year"))==str(year):
         catalog_track=row.get("track"); catalog_categories=row.get("categories"); catalog_metadata=dict(row.get("metadata") or {})
-        row.update(paper)
-        saved_metadata=row.get("metadata") if isinstance(row.get("metadata"),dict) else {}
+        for key in ("abstract","authors","published","url","pdf_url"):
+            if not row.get(key) and paper.get(key): row[key]=paper[key]
+        saved_identifiers=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}
+        row_identifiers=row.get("identifiers") if isinstance(row.get("identifiers"),dict) else {}
+        row["identifiers"]={**saved_identifiers,**row_identifiers}
+        saved_metadata=paper.get("metadata") if isinstance(paper.get("metadata"),dict) else {}
         row["metadata"]={**saved_metadata,**catalog_metadata}; row["categories"]=catalog_categories
         set_track(row,catalog_track,source=catalog_metadata.get("track_source"))
-        return
-    _detail(row)
-    if abstract_is_real(row.get("abstract")): write_json(path,{"schema_version":1,"year":year,"title_key":_key(row.get("title")),"paper":row})
+        if abstract_is_real(row.get("abstract")): return
+    try:
+        _detail(row)
+    finally:
+        write_json(path,{"schema_version":1,"year":year,"title_key":_key(row.get("title")),"complete":abstract_is_real(row.get("abstract")),"paper":row})
 def _detail(row):
     identity=re.search(r"/proceedings/(\d{4})/(\d+)/?$",clean(row.get("url")))
     if clean(row.get("pdf_url")) and identity:
         row.setdefault("identifiers",{})["doi"]=f"10.24963/ijcai.{identity.group(1)}/{int(identity.group(2))}"
         official_pdf_abstract(row,source="official_ijcai_pdf")
+        if not abstract_is_real(row.get("abstract")):exact_identity_enrich(row)
+        if not abstract_is_real(row.get("abstract")):_extended_abstract_enrich(row)
         return
     r=response(row["url"],timeout=40); s=BeautifulSoup(r.text,"html.parser")
     node=s.select_one(".abstract, #abstract, div.col-md-12 > p"); text=clean(node.get_text(" ",strip=True) if node else "")
@@ -54,9 +72,9 @@ def _accepted(html,year,url,track):
     s=BeautifulSoup(html,"html.parser"); rows=[]; seen=set(); containers=s.select(".ij-paper"); candidate_count=0
     for node in containers:
         t=node.select_one(".ij-ptitle"); title=clean(t.get_text(" ",strip=True) if t else "")
-        if _key(title)=="title tbd":continue
+        if not title or _key(title)=="title tbd":continue
         candidate_count+=1
-        if not looks_like_title(title) or _key(title) in seen:continue
+        if _key(title) in seen:continue
         seen.add(_key(title)); pidnode=node.select_one(".ij-pid"); pid=clean(pidnode.get_text(" ",strip=True) if pidnode else "").lstrip("#")
         authors=[clean(x.get_text(" ",strip=True)) for x in node.select(".ij-author")]; abstract=node.select_one(".ij-abstract")
         row={"title":title,"abstract":clean(abstract.get_text(" ",strip=True) if abstract else ""),"authors":authors,"published":"","year":year,"url":url+(f"#paper-{pid}" if pid else ""),"pdf_url":"","venue":"IJCAI","categories":[clean(x.get_text(" ",strip=True)) for x in node.select(".ij-kw") if clean(x.get_text(" ",strip=True))],"identifiers":{"ijcai_paper_id":pid},"metadata":{"official_accepted_papers_page":url}}
@@ -66,23 +84,35 @@ def _accepted(html,year,url,track):
         if not abstract_is_real(row.get("abstract")): exact_identity_enrich(row)
     return rows,candidate_count
 def fetch_metadata(spec):
-    year=int(spec["years"][0]); list_url=f"https://www.ijcai.org/proceedings/{year}/"; r=get(list_url,timeout=60); requests=[receipt(r)]; rows=[]
+    year=int(spec["years"][0]); list_url=f"https://www.ijcai.org/proceedings/{year}/"; r=get(list_url,timeout=60); requests=[receipt(r)]; rows=[]; by_locator={}
     if r.ok:
         s=BeautifulSoup(r.text,"html.parser")
         wrappers=s.select("div.paper_wrapper")
         for wrapper in wrappers:
             t=wrapper.select_one(".title"); title=clean(t.get_text(" ",strip=True) if t else "")
-            if not looks_like_title(title):continue
+            if not title or _key(title)=="title tbd":continue
             authors=wrapper.select_one(".authors"); detail=wrapper.select_one("a[href*='/proceedings/'][href]"); pdf=wrapper.find("a",string=re.compile("pdf",re.I))
             section=wrapper.find_parent(class_="section")
             track_node=section.select_one(".section_title") if section else None
             track=clean(track_node.get_text(" ",strip=True) if track_node else "")
             row={"title":title,"abstract":"","authors":[clean(authors.get_text(" ",strip=True))] if authors else [],"published":"","year":year,"url":urljoin(list_url,str(detail.get("href"))) if detail else "","pdf_url":urljoin(list_url,str(pdf.get("href"))) if pdf else "","venue":"IJCAI","categories":[track] if track else [],"identifiers":{},"metadata":{"official_index":list_url}}
             set_track(row,track,source="ijcai_proceedings_section")
+            locator=clean(row.get("url") or row.get("pdf_url"))
+            if locator and locator in by_locator:
+                existing=by_locator[locator]
+                if _key(existing.get("title"))!=_key(title):raise IncompleteCatalogError(f"IJCAI {year} locator maps to conflicting titles: {locator}")
+                tracks=sorted({clean(existing.get("track")),track}-{""})
+                combined="; ".join(tracks); existing["categories"]=tracks
+                set_track(existing,combined,source="ijcai_proceedings_cross_listed_sections")
+                existing.setdefault("metadata",{})["official_cross_listed_tracks"]=tracks
+                continue
+            if locator:by_locator[locator]=row
             rows.append(row)
     if rows:
         with ThreadPoolExecutor(max_workers=max(1,min(worker_count(spec,8),len(rows)))) as pool:list(pool.map(lambda row:_enrich(year,row),rows))
-        return finish(spec,rows,adapter="ijcai_proceedings",requests=requests,proof="official_ijcai_index_exhausted_and_all_details_enriched",discovered_count=len(wrappers))
+        result,details=finish(spec,rows,adapter="ijcai_proceedings",requests=requests,proof="official_ijcai_index_exhausted_and_all_details_enriched",discovered_count=len(rows))
+        details["catalog_container_count"]=len(wrappers); details["cross_listed_container_count"]=len(wrappers)-len(rows)
+        return result,details
     if r.ok and wrappers:
         raise IncompleteCatalogError(f"IJCAI proceedings exposed {len(wrappers)} paper containers but none parsed")
     url=f"https://{year}.ijcai.org/accepted-papers/"; accepted=get(url,timeout=60)

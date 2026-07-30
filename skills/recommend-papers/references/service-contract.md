@@ -4,7 +4,7 @@
 
 Use the backend only for normal paper discovery, metadata acquisition, shortlisting, full-text acquisition, reading, ranking, and run completion. The backend owns network behavior, channel parsing, validation, caching, and resumable state. Codex owns the research plan, title-and-abstract scores, evidence cards, synthesis, and the user-facing answer.
 
-Resolve `SERVICE` as `scripts/paper_service.py` relative to the installed `SKILL.md`. Use one Python 3.10+ command prefix for the entire run. Start with:
+Resolve `SERVICE` as `scripts/paper_service.py` relative to the installed `SKILL.md`. Resolve the command prefix once from `installation.json` in the skill work directory: `%LOCALAPPDATA%\TASTE\recommend-papers` on Windows, `~/Library/Application Support/TASTE/recommend-papers` on macOS, or `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers` on other systems. Use its exact `python` path, which belongs to the installer-created `taste` environment or its first available sequential suffix. The entry point performs the same handoff when invoked with another Python. Keep the prefix fixed, and use only backend-returned paths below this work directory. Do not guess or create an environment, install dependencies, migrate caches, or write inside the skill during a run. If the recorded runtime is missing or incomplete, tell the user to rerun the repository root `install.py` and stop. Start with:
 
 ```text
 <python-prefix> <service> doctor
@@ -22,7 +22,7 @@ Create a run with:
 <python-prefix> <service> init-run [--mode MODE] [--question QUESTION] [--parent-run-dir COMPLETED_RUN]
 ```
 
-Use `inspect --run-dir <run-dir>` to inspect an existing run. Continue an active same-scope run. Use `--parent-run-dir` only for a completed run when a materially different question, corpus, date range, or ranking objective needs a child run.
+Use `inspect --run-dir <run-dir>` to inspect an existing run. It returns `status: stale` with a non-success exit when current channel validators reject the run's metadata cache. Continue only an active same-scope run whose `reuse_audit.reusable` is true and whose source receipts satisfy the current channel contracts. Never resume a `blocked`, `error`, or `temporarily_unresolved` run as a metadata source; create a new run and reacquire metadata when the audit is stale or a receipt lacks current channel-specific selection/exhaustion evidence. Use `--parent-run-dir` only for a completed run when a materially different question, corpus, date range, or ranking objective needs a child run.
 
 The normal workflow uses these artifacts:
 
@@ -75,11 +75,11 @@ Run:
 <python-prefix> <service> metadata --plan <run-dir>/plan.json --run-dir <run-dir>
 ```
 
-Wait for the command's final exit and receipt. Inspect every selected source receipt. Require `status: complete`, complete abstracts and channel-declared fields, structured catalog or pagination exhaustion, requested/effective-year binding for conferences, and no unresolved transient failure. Do not continue from partial coverage.
+Wait for the command's final exit and receipt. Inspect every selected source receipt. Require `status: complete`, complete abstracts and channel-declared fields, structured catalog or pagination exhaustion, requested/effective-year binding for conferences, and no unresolved transient failure. Retain a rare official record without an abstract only when the owning channel records structured exact-identity proof that both its official detail and full text publish none; this is not a transient or partial cache. Do not continue from partial coverage.
 
 Treat the normalized plan as frozen after metadata acquisition. If its scope or ranking objective changes, create a child run or rerun metadata with a new run instead of editing downstream artifacts against a stale plan.
 
-The backend may reuse only a current-schema metadata cache that passes the same current channel validation. Older, malformed, or mismatched metadata caches are misses and normal commands never rewrite them. `reuse` permits valid fresh cache reuse, `refresh` fetches selected sources again, and `only` forbids network access. A cache miss or validation failure under `only` blocks the source.
+The backend may reuse as a completed source only a current-schema metadata cache that passes the same current channel validation. While acquisition is incomplete, it may retain identity-bound partial pages or paper checkpoints and later fetch only their missing fields; these checkpoints never count as completed source coverage, and a complete cache hit does not run supplementation. Older, malformed, or mismatched cache/checkpoint formats are misses and normal commands never upgrade or rewrite them. `reuse` permits valid fresh cache reuse and resumable supplementation, `refresh` fetches selected sources again while retaining valid checkpoints, and `only` forbids network access and therefore requires a complete validated cache.
 
 ## Metadata scoring and shortlist
 

@@ -73,7 +73,7 @@ def claude_status() -> dict[str, Any]:
     if clean(os.environ.get("ANTHROPIC_API_KEY")):
         return {"available": True, "installed": True, "authenticated": True, "path": claude, "auth_method": "environment_api_key"}
     try:
-        process = subprocess.run([claude, "auth", "status", "--json"], text=True, capture_output=True, timeout=15, check=False)
+        process = subprocess.run([claude, "auth", "status", "--json"], text=True, encoding="utf-8", capture_output=True, timeout=15, check=False)
         payload = json.loads(process.stdout) if process.stdout.strip() else {}
         authenticated = process.returncode == 0 and payload.get("loggedIn") is True
         return {
@@ -185,6 +185,7 @@ def _run_one(claude: str, item: dict[str, Any], timeout_sec: int, repair_suffix:
             env=environment,
             input=prompt,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             timeout=max(60, int(timeout_sec)),
             check=False,

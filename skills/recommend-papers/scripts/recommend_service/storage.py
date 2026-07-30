@@ -10,35 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from filelock import FileLock, Timeout
+from runtime_layout import work_root
 
 
-APP_NAMESPACE = Path("taste") / "recommend-papers"
-
-
-def env_path(name: str, fallback: Path, *, ignore_relative: bool = False) -> Path:
-    raw = str(os.environ.get(name) or "").strip()
-    if not raw:
-        return fallback.expanduser().resolve(strict=False)
-    candidate = Path(raw).expanduser()
-    if not candidate.is_absolute():
-        if ignore_relative:
-            return fallback.expanduser().resolve(strict=False)
-        raise ValueError(f"{name} must be an absolute path")
-    return candidate.resolve(strict=False)
-
-
-XDG_STATE_HOME = env_path("XDG_STATE_HOME", Path.home() / ".local" / "state", ignore_relative=True)
-XDG_CACHE_HOME = env_path("XDG_CACHE_HOME", Path.home() / ".cache", ignore_relative=True)
-STATE_ROOT = env_path(
-    "RECOMMEND_PAPERS_STATE_DIR",
-    XDG_STATE_HOME / APP_NAMESPACE,
-)
-CACHE_ROOT = env_path("RECOMMEND_PAPERS_CACHE_DIR", XDG_CACHE_HOME / APP_NAMESPACE)
-DATA_ROOT = STATE_ROOT
-RUNS_ROOT = DATA_ROOT / "runs"
+WORK_ROOT = work_root()
+DATA_ROOT = WORK_ROOT
+RUNS_ROOT = WORK_ROOT / "runs"
+CACHE_ROOT = WORK_ROOT / "cache"
+STATE_ROOT = WORK_ROOT / "state"
 METADATA_CACHE_ROOT = CACHE_ROOT / "metadata"
 FULLTEXT_CACHE_ROOT = CACHE_ROOT / "fulltext"
-HTTP_STATE_ROOT = DATA_ROOT / "state" / "http"
+HTTP_STATE_ROOT = STATE_ROOT / "http"
 
 
 def now_iso() -> str:
@@ -83,11 +65,13 @@ def git_root_for(path: Path) -> Path | None:
 
 def safe_write_target(path: Path) -> Path:
     target = path.expanduser().resolve(strict=False)
+    if not target.is_relative_to(WORK_ROOT):
+        raise ValueError(f"Runtime writes must remain inside the recommend-papers work directory {WORK_ROOT}: {target}")
     root = git_root_for(target)
     if root is not None:
         raise ValueError(
             f"Refusing to write recommend-papers runtime data inside Git repository {root}: {target}. "
-            "Use the external run directory."
+            "Rerun install.py so the platform work directory can be used."
         )
     return target
 

@@ -14,10 +14,14 @@ FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openaire_repository","openalex_doi","u
 FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,required_official_identifiers=("doi",),fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 def fetch_metadata(spec):
     owned=dict(spec,venue_id=ID)
+    year=int(owned["years"][0])
     return fetch_acm_venue(
         owned,venue_name="WWW",dblp_template="https://dblp.org/db/conf/www/www{year}.xml",
         count_unique_official_candidates=True,official_catalog_fetcher=www_official_catalog,
         official_route_count=2,official_candidate_count_field="catalog_union_unique_candidate_count",
+        historical_index_fallback=year in {2021, 2022, 2023, 2024, 2025},
+        dblp_filename_prefix="www",
+        final_proof="official_or_historical_acm_doi_bound_www_proceedings_with_exact_identity_abstract_enrichment",
     )
 def pdf_candidates(paper:dict[str,Any]):
     rows=explicit_pdf(paper,"www_official_pdf",SOURCE); ids=paper.get("identifiers") if isinstance(paper.get("identifiers"),dict) else {}; doi=clean(ids.get("doi"))
@@ -38,5 +42,5 @@ CHANNEL=conference_channel(
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,
     fulltext_schema=4,
     owner_hosts=("thewebconf.org",),venue_tokens=("the web conference","webconf"),
-    completion_evidence_kinds=("official_title_pool",),
+    completion_evidence_kinds=("official_title_pool","historical_acm_dblp_proceedings"),
 )

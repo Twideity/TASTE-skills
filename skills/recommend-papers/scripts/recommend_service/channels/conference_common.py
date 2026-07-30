@@ -5,7 +5,7 @@ from typing import Any, Iterable
 
 from ..storage import stable_hash
 from .identifiers import canonical
-from .runtime import abstract_is_real, clean, required_metadata_audit
+from .runtime import abstract_is_available_or_verified, clean, required_metadata_audit
 
 
 def _date_text(value: Any) -> str:
@@ -42,7 +42,7 @@ def _metadata_audit(
     invalid_abstracts = [
         clean(row.get("title")) if isinstance(row, dict) else "<malformed-row>"
         for row in rows
-        if not isinstance(row, dict) or not abstract_is_real(row.get("abstract"))
+        if not abstract_is_available_or_verified(row)
     ]
     categorized = sum(isinstance(row, dict) and bool(row.get("categories")) for row in rows)
     required = required_metadata_audit(rows, required_fields)
