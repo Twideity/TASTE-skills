@@ -16,13 +16,13 @@ From the repository root, run:
 python install.py
 ```
 
-The installer finds Python 3.10+, creates a private virtual environment named `taste` in the skill work directory (or `taste1`, `taste2`, and so on when occupied), installs dependencies, records the exact environment, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing managed installations are reused; conflicting skill installations are preserved under the same work directory.
+The installer finds Python 3.10+, creates a private virtual environment named `taste` in the skill work directory, installs dependencies, records the exact environment, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing managed installations are reused; conflicting skill installations are preserved under the same work directory.
 
 In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the installed skill does not appear.
 
 ### 2. Configure OpenReview
 
-The installer creates the OpenReview configuration in the skill work directory and prints its exact path. Open that file:
+Configuring an OpenReview account makes it easier to crawl papers through OpenReview. Open this file:
 
 ```text
 <work-root>/config/read.env
@@ -100,16 +100,11 @@ Continue only when the output includes:
 
 Defaults are fallbacks rather than minimums. Each turn may independently customize research mode, sources, dates, categories, shortlist/recommendation counts, cache policy, reading backend, scoring priorities, output language, and stopping stage. Follow-up directions can create child runs that link prior evidence without copying or mutating it.
 
-- Metadata shortlist for full-text acquisition and deep reading: 100 papers.
-- Final recommendations: 20 papers.
-- Conferences: the latest single year with complete usable metadata for NeurIPS, ICLR, and ICML.
-- Built-in conference coverage also includes SIGKDD/KDD, SIGIR, CIKM, AAAI, ICCV, WWW, CVPR, ACL, IJCAI, ECCV, and EMNLP. Conference metadata uses the corresponding registered channel and is cached only after the complete title-and-abstract corpus is verified. A transient error leaves the requested year unresolved rather than selecting an older edition; acquisition resumes from saved progress.
-- The skill supports 16 built-in literature channels: 14 conference channels plus arXiv and bioRxiv.
-- WWW coverage uses official The Web Conference accepted/program lists where available, and the complete DOI-bound ACM proceedings index for historical editions whose event sites have retired. Missing metadata is filled only when it can be matched to the same paper; an unverified or unavailable public full text is reported as a gap rather than replaced with a different paper.
-- arXiv: the trailing six calendar months, inclusive, across `cs.AI`, `cs.LG`, `stat.ML`, `cs.CL`, `cs.CV`, `cs.IR`, `cs.RO`, `eess.SY`, `cs.MA`, and `cs.NE` unless the user explicitly supplies categories.
-- Topic-adaptive sources: one to three additional sources selected by Codex.
-- Full-text download workers: 8 globally. Each channel has its own PDF concurrency slot, while request intervals, cross-process gates, and cooldowns are keyed by the actual API or host. The owning channel declares which official and same-paper fallback routes may run; enabling a route for one channel does not enable it for another. DBLP defaults to one slot and rotates among its three official mirrors on network/5xx failures; a long `Retry-After` is deferred instead of freezing the run. OpenReview defaults to one shared slot and cannot exceed three; official-client login/API/attachment and direct PDF/HTML requests share this gate. A worker cannot wait indefinitely for a cooldown or occupied cross-process slot. Papers deferred by 429/403/challenge are labeled temporary, then retried once through a single recovery worker after the shared cooldown instead of being reported as having no PDF. ECCV archive and virtual-page routes derive the official main PDF while excluding supplements, posters, and slides.
-- Reading defaults to one fresh external Claude CLI process per paper through a continuously refilled pool capped at 16 simultaneous processes. If Claude is unavailable or explicitly disabled, exactly three Codex subagents directly read three balanced paper batches without per-paper artifacts.
+- The top 100 papers enter full-text acquisition and deep reading; the final 20 are recommended.
+- Default sources are the latest complete usable year of NeurIPS, ICLR, and ICML, plus arXiv. arXiv covers the trailing six calendar months across `cs.AI`, `cs.LG`, `stat.ML`, `cs.CL`, `cs.CV`, `cs.IR`, `cs.RO`, `eess.SY`, `cs.MA`, and `cs.NE`. Codex also selects one to three additional sources based on the topic.
+- Other built-in sources include SIGKDD/KDD, SIGIR, CIKM, AAAI, ICCV, WWW, CVPR, ACL, IJCAI, ECCV, EMNLP, and bioRxiv.
+- Full texts are downloaded in parallel from official sources. Temporary failures are retried automatically, and papers whose full text remains unavailable are reported clearly.
+- Deep reading uses Claude CLI by default. If Claude is unavailable or explicitly disabled, Codex subagents read balanced paper batches directly.
 
 Users may override the shortlist count, final recommendation count, explicit sources, categories, date range, and ranking priorities in the request.
 
@@ -125,8 +120,6 @@ To disable the first method for the current Codex conversation, say:
 ```text
 Do not use Claude for deep reading in this conversation. Use exactly three Codex subagents to read three balanced paper batches directly.
 ```
-
-Chinese instructions such as `本次对话不要使用 Claude 精读，全部改用三个 Codex subagent 分批直接阅读` or simply `不要用第一种精读方法` have the same effect. This preference remains active across every later question, changed research direction, continuation, and child run in the same Codex conversation. Silence in a later turn does not restore Claude. To switch back, explicitly say `Use Claude for deep reading again for the rest of this conversation` or `后续重新使用 Claude 精读`. A separate new Codex conversation has no access to the preference from this one.
 
 ## Workflow
 
@@ -221,13 +214,13 @@ Released under the [MIT License](LICENSE).
 python install.py
 ```
 
-安装器会自动寻找Python 3.10以上版本，在skill工作目录内创建名为`taste`的私有虚拟环境；名称被占用时依次使用`taste1`、`taste2`等。随后安装器会安装依赖、记录实际环境、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突skill安装会保存在同一工作目录内。
+安装器会自动寻找Python 3.10以上版本，在skill工作目录内创建名为`taste`的私有虚拟环境。随后安装器会安装依赖、记录实际环境、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突skill安装会保存在同一工作目录内。
 
 在Codex中使用`/skills`或输入`$recommend-papers`。安装后如未显示，请重启Codex。
 
 ### 2. 配置OpenReview账户
 
-安装器会在skill工作目录内生成OpenReview配置，并输出其准确路径。请打开该文件：
+配置OpenReview账户方便通过openreview爬取文章。请打开该文件：
 
 ```text
 <工作目录>/config/read.env
@@ -305,16 +298,11 @@ python $service doctor
 
 默认值只是未指定设置的兜底值，不是最低要求。每一轮都可分别调整研究模式、渠道、日期、分类、初筛/推荐数量、缓存策略、阅读后端、评分重点、输出语言和停止阶段。后续方向可以创建链接上一轮证据的子任务，不复制或修改上一轮产物。
 
-- 进入全文下载和精读的元数据前100篇。
-- 最终推荐前20篇。
-- 会议为最新完整可用年份的 NeurIPS、ICLR、ICML。
-- 内置会议还包括 SIGKDD/KDD、SIGIR、CIKM、AAAI、ICCV、WWW、CVPR、ACL、IJCAI、ECCV、EMNLP；分别使用对应注册渠道的正式全量路径，只有完整标题与摘要全集通过验证后才会写入年度缓存。临时限流或网络故障时，该年份保持“暂未解析”，不会被误判为不存在并回退旧年份；正式抓取可从已保存进度继续。
-- skill 内置16个论文渠道：14个会议渠道，加上 arXiv 和 bioRxiv。
-- WWW 在可用时以 The Web Conference 官方录用/日程列表确定论文范围；历史会议站点已退役时，使用 DOI 绑定的完整 ACM proceedings 索引。缺失信息只有在确认属于同一篇论文时才会补齐；无法验证或未公开的全文会如实报告为缺口，不会用其他论文代替。
-- arXiv 为最近六个日历月，默认分类包括 `cs.AI`、`cs.LG`、`stat.ML`、`cs.CL`、`cs.CV`、`cs.IR`、`cs.RO`、`eess.SY`、`cs.MA`、`cs.NE`。
-- Codex根据主题增加1–3个渠道。
-- 全文下载默认全局8个worker；每个渠道有自己的PDF并发槽，请求间隔、跨进程门控和冷却则按实际API或主机管理。每个渠道分别声明可用的官方路线与同篇回退路线，给一个渠道新增路线不会自动影响其他渠道。DBLP默认1个槽位，网络错误或5xx时会在三个官方镜像间切换；过长的 `Retry-After` 会延期而不是卡住整次运行。OpenReview默认只使用1个共享槽位，且无论如何不超过3；官方client登录/API/附件与PDF/HTML直链共用同一门控和冷却。单个worker不会无限等待冷却或被占用的跨进程槽位。因429、403或challenge延期的论文会标记为暂时失败，并在冷却后由1个恢复worker自动重试一次，不会被表述为“没有PDF”。ECCV归档页和virtual页可定位官方主PDF，并排除supplement、poster与slides。
-- 默认每篇全文使用一个全新的外部Claude CLI进程，但同时最多运行16个；任一进程完成后立即补入下一篇。Claude不可用或用户明确禁用时，恰好启动三个Codex subagent，直接阅读平均分配的三批论文，不生成逐篇产物。
+- 排名前100篇进入全文下载和精读，最终推荐前20篇。
+- 默认调研渠道为最新完整可用年份的 NeurIPS、ICLR、ICML，以及 arXiv。arXiv 时间限制为最近六个日历月，默认分类包括 `cs.AI`、`cs.LG`、`stat.ML`、`cs.CL`、`cs.CV`、`cs.IR`、`cs.RO`、`eess.SY`、`cs.MA`、`cs.NE`。Codex还会根据主题增加1–3个其他渠道。
+- skill 内置渠道还包括 SIGKDD/KDD、SIGIR、CIKM、AAAI、ICCV、WWW、CVPR、ACL、IJCAI、ECCV、EMNLP、bioRxiv。
+- 全文会从官方渠道并行下载；临时失败会自动重试，最终仍无法获取的论文会明确报告。
+- 精读默认使用Claude CLI；Claude不可用或用户明确禁用时，改由Codex subagent分批直接阅读。
 
 用户可在请求中覆盖初筛数量、最终推荐数量、渠道、分类、日期和排名侧重点。
 
@@ -330,8 +318,6 @@ python $service doctor
 ```text
 本次对话不要使用 Claude 精读，全部改用三个 Codex subagent 分批直接阅读。
 ```
-
-说`不要用第一种精读方法`或`不要用Claude精读`也会触发同一设置。该要求默认对当前整个Codex对话持续有效，包括后续追问、切换研究方向、继续原run和创建child run；后面的消息没有再次提到Claude，不代表取消该设置。只有用户明确说`后续重新使用 Claude 精读`，Codex才可以恢复第一种方式。如果只想临时禁用一轮，必须明确说`仅这一轮不要用Claude精读`。新建的另一个Codex对话不会自动继承本对话偏好。
 
 ## 完整工作流程
 
