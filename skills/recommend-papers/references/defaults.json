@@ -13,7 +13,8 @@
   },
   "reading": {
     "preference": "auto",
-    "external_claude_workers": 16
+    "external_claude_workers": 16,
+    "external_claude_timeout_seconds": 360
   },
   "default_scope": {
     "baseline_venues": ["neurips", "iclr", "icml"],

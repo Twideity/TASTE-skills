@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from .defaults import CACHE_POLICY, DEFAULT_FINAL_TARGET, DEFAULT_SHORTLIST_TARGET, METADATA_CACHE_MAX_AGE_DAYS
 from .fulltext import acquire_many
 from .metadata import clean, deduplicate, fetch_source, paper_identity, validate_plan
 from .channels.runtime import (
@@ -128,10 +129,10 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
                 "Child plan violates the inherited conversation-level reading preference: " + ", ".join(mismatched)
             )
     write_json(directory / "plan.json", plan)
-    policy = clean(plan.get("cache_policy") or "reuse").lower()
+    policy = clean(plan.get("cache_policy") or CACHE_POLICY).lower()
     if policy not in {"reuse", "refresh", "only"}:
         raise ValueError("cache_policy must be reuse, refresh, or only")
-    max_age_days = _number(plan.get("metadata_cache_max_age_days", 7), label="metadata_cache_max_age_days", maximum=3650)
+    max_age_days = _number(plan.get("metadata_cache_max_age_days", METADATA_CACHE_MAX_AGE_DAYS), label="metadata_cache_max_age_days", maximum=3650)
     all_rows: list[dict[str, Any]] = []
     receipts_by_index: dict[int, dict[str, Any]] = {}
     papers_by_index: dict[int, list[dict[str, Any]]] = {}
@@ -302,7 +303,7 @@ def build_shortlist(run_dir: Path, scores_path: Path, target: int | None) -> dic
     planned_target = (plan.get("workflow") or {}).get("shortlist_target")
     if target is not None and planned_target is not None and int(target) != int(planned_target):
         raise ValueError("--target conflicts with workflow.shortlist_target")
-    target_count = int(target if target is not None else planned_target or 100)
+    target_count = int(target if target is not None else planned_target or DEFAULT_SHORTLIST_TARGET)
     if target_count < 1:
         raise ValueError("shortlist target must be a positive integer")
     selected = ordered[:target_count]
@@ -585,7 +586,7 @@ def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str
     planned_target = (plan.get("workflow") or {}).get("final_target")
     if target is not None and planned_target is not None and int(target) != int(planned_target):
         raise ValueError("--target conflicts with workflow.final_target")
-    target_count = int(target if target is not None else planned_target or 20)
+    target_count = int(target if target is not None else planned_target or DEFAULT_FINAL_TARGET)
     if target_count < 1:
         raise ValueError("final target must be a positive integer")
     payload = {

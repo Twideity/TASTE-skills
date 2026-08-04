@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -65,13 +66,29 @@ def _fingerprints(item: dict[str, Any]) -> dict[str, str]:
     pdf_path = Path(clean(item.get("pdf_path"))).expanduser() if clean(item.get("pdf_path")) else Path()
     full_text_sha256 = _file_sha256(path)
     pdf_sha256 = _file_sha256(pdf_path) if str(pdf_path) != "." else ""
-    revision = hashlib.sha256(f"full_text_sha256={full_text_sha256}\npdf_sha256={pdf_sha256}\n".encode("ascii")).hexdigest()
-    return {"full_text_sha256": full_text_sha256, "pdf_sha256": pdf_sha256, "content_revision": revision}
+    paper = item.get("paper") if isinstance(item.get("paper"), dict) else {}
+    source_abstract_sha256 = _sha256_text(_source_abstract(paper))
+    fixed_abstract_zh_sha256 = _sha256_text(_fixed_abstract_zh(paper))
+    revision = hashlib.sha256(
+        f"full_text_sha256={full_text_sha256}\npdf_sha256={pdf_sha256}\nsource_abstract_sha256={source_abstract_sha256}\nfixed_abstract_zh_sha256={fixed_abstract_zh_sha256}\n".encode("ascii")
+    ).hexdigest()
+    return {
+        "full_text_sha256": full_text_sha256,
+        "pdf_sha256": pdf_sha256,
+        "source_abstract_sha256": source_abstract_sha256,
+        "fixed_abstract_zh_sha256": fixed_abstract_zh_sha256,
+        "content_revision": revision,
+    }
 
 
 def _source_abstract(paper: dict[str, Any]) -> str:
     metadata = paper.get("metadata") if isinstance(paper.get("metadata"), dict) else {}
     return clean(paper.get("abstract_en") or paper.get("abstract") or metadata.get("abstract_en") or metadata.get("abstract"))
+
+
+def _fixed_abstract_zh(paper: dict[str, Any]) -> str:
+    metadata = paper.get("metadata") if isinstance(paper.get("metadata"), dict) else {}
+    return clean(paper.get("abstract_zh") or metadata.get("abstract_zh"))
 
 
 def _accepted_pdf_url(item: dict[str, Any], paper: dict[str, Any]) -> str:
@@ -142,26 +159,15 @@ def _normalize_read_artifacts(
         receipt["title"] = current_title
     if clean(receipt.get("source")):
         receipt["source"] = clean(paper.get("venue") or paper.get("source") or item.get("source"))
+    receipt.pop("abstract_sentence_map", None)
     receipt["article_markdown_path"] = str(read_path)
     audit.update({
         "article_markdown_path": str(read_path),
         "text_path": str(Path(clean(item.get("text_path"))).expanduser()),
         "full_text_sha256": fingerprints["full_text_sha256"],
-        "source_abstract_sha256": _sha256_text(source_abstract),
+        "source_abstract_sha256": fingerprints["source_abstract_sha256"],
         "read_sha256": _sha256_text(normalized),
     })
-    sentence_map = receipt.get("abstract_sentence_map")
-    source_sentences = [
-        part.strip()
-        for part in re.split(r"(?<=[.!?])\s+", source_abstract)
-        if part.strip()
-    ]
-    if isinstance(sentence_map, list) and len(sentence_map) == len(source_sentences):
-        receipt["abstract_sentence_map"] = [
-            {**row, "source_sha256": _sha256_text(source)}
-            if isinstance(row, dict) else row
-            for source, row in zip(source_sentences, sentence_map)
-        ]
     if normalized != text:
         audit["deterministic_metadata_normalization"] = True
     receipt["deep_read_audit"] = audit
@@ -186,9 +192,13 @@ def _markdown_link(label: str, url: Any) -> str:
 def _deep_read_prompt(item: dict[str, Any]) -> str:
     source = clean(item.get("source")) or "来源未提供"
     source_label = _source_label(item, {})
+    source_abstract = clean(item.get("source_abstract"))
+    fixed_abstract_zh = clean(item.get("fixed_abstract_zh"))
     abstract_rule = (
-        "把 source_abstract 的每个英文句子完整翻译成中文，不得概括、漏掉数字/结论/限制；专名和缩写可保留英文。"
-        if clean(item.get("source_abstract")) else
+        "元数据已经提供中文摘要；把上面提供的 fixed_abstract_zh 原样写入 read_markdown 的“摘要”栏目，不得翻译、改写、增删或另行生成摘要。"
+        if fixed_abstract_zh else
+        "把上面提供的 source_abstract 完整翻译成一段中文，直接写入 read_markdown 的“摘要”栏目；不得概括、漏掉数字/结论/限制，专名和缩写可保留英文。该栏目是唯一的摘要翻译产物。"
+        if source_abstract else
         "来源摘要缺失；在回执中报告证据缺口，不得用元数据臆造摘要。"
     )
     return f"""你是 TASTE Reading 为这一篇论文启动的专用 Claude 精读进程。只处理本队列项，不得读取其他论文，也不得调用 Agent 或 Task。
@@ -200,7 +210,13 @@ def _deep_read_prompt(item: dict[str, Any]) -> str:
 
 不得调用写文件工具。最终严格返回结构化对象：`read_markdown` 是完整 read.md 文本，`receipt` 是回执对象；后端只会把它们写入 `{item.get('read_path')}` 和 `{item.get('receipt_path')}`。
 
-必须从头到尾分块检查全文，不能只读摘要、开头或搜索片段。完成后 `evidence_chars` 必须不少于 {int(item.get('full_text_chars') or 0)}，并绑定给定 SHA-256。科学内容只放在 `read_markdown`；`receipt` 只放机器状态、哈希、路径和逐句摘要翻译映射。
+必须从头到尾分块检查全文，不能只读摘要、开头或搜索片段。完成后 `evidence_chars` 必须不少于 {int(item.get('full_text_chars') or 0)}。科学内容只放在 `read_markdown`；`receipt` 只放机器状态、路径和全文检查声明。确定性哈希由后端生成，不能由你生成。
+
+本篇元数据英文摘要（`source_abstract`，JSON字符串；没有 fixed_abstract_zh 时，摘要翻译必须只以此为准）：
+{json.dumps(source_abstract, ensure_ascii=False)}
+
+本篇元数据中文摘要（`fixed_abstract_zh`，JSON字符串；非空时必须优先原样使用）：
+{json.dumps(fixed_abstract_zh, ensure_ascii=False)}
 
 read.md 必须严格使用：
 # {item.get('title')}
@@ -224,9 +240,7 @@ read.md 必须严格使用：
 
 receipt JSON 必须满足：
 - `status="complete"`, `paper_id="{item.get('paper_id')}"`, `title="{item.get('title')}"`, `source="{source}"`, `subagent_deep_read=true`, `article_markdown_path="{item.get('read_path')}"`。
-- `abstract_sentence_map` 按 source_abstract 原句顺序提供 `source_sha256` 与 `translation_zh`。
 - `deep_read_audit.mode="dedicated_claude_subagent"`, `subagent_used=true`, `status="complete"`, `text_path="{item.get('full_text_path')}"`, `evidence_chars` 覆盖全文，`article_markdown_path` 为上述 read.md，`article_markdown_written=true`。
-- `deep_read_audit.full_text_sha256="{item.get('full_text_sha256')}"`, `source_abstract_sha256="{item.get('source_abstract_sha256')}"`；后端会在写完后重新绑定确定性路径与哈希。
 """
 
 
@@ -256,6 +270,7 @@ def prepare_reads(run_dir: Path) -> dict[str, Any]:
         else:
             paper = item.get("paper") if isinstance(item.get("paper"), dict) else {}
             source_abstract = _source_abstract(paper)
+            fixed_abstract_zh = _fixed_abstract_zh(paper)
             queue_item = {
                 "identity": item.get("identity"),
                 "paper_id": item.get("identity"),
@@ -274,7 +289,8 @@ def prepare_reads(run_dir: Path) -> dict[str, Any]:
                 "full_text_chars": item.get("text_chars"),
                 "full_text_sha256": fingerprints["full_text_sha256"],
                 "source_abstract": source_abstract,
-                "source_abstract_sha256": _sha256_text(source_abstract),
+                "source_abstract_sha256": fingerprints["source_abstract_sha256"],
+                "fixed_abstract_zh": fixed_abstract_zh,
             }
             write_text(Path(queue_item["prompt_path"]), _deep_read_prompt(queue_item))
             pending.append(queue_item)
@@ -316,6 +332,7 @@ def prepare_fast_batches(run_dir: Path) -> dict[str, Any]:
                 "full_text_path": item.get("text_path"),
                 "full_text_chars": item.get("text_chars"),
                 "source_abstract": _source_abstract(paper),
+                "fixed_abstract_zh": _fixed_abstract_zh(paper),
             })
         cursor += size
         manifest_path = directory / f"codex_fast_batch_{batch_index}.json"
@@ -425,7 +442,7 @@ def validate_read(text: str, title: str, paper: dict[str, Any] | None = None) ->
     paper = paper if isinstance(paper, dict) else {}
     metadata = paper.get("metadata") if isinstance(paper.get("metadata"), dict) else {}
     source_abstract = clean(paper.get("abstract_en") or paper.get("abstract") or metadata.get("abstract_en") or metadata.get("abstract"))
-    fixed_abstract = clean(paper.get("abstract_zh") or metadata.get("abstract_zh"))
+    fixed_abstract = _fixed_abstract_zh(paper)
     issue = _translation_issue(sections["摘要"], source_abstract) if sections["摘要"] else ""
     if issue:
         errors.append(f"abstract translation quality failed: {issue}")
@@ -444,23 +461,9 @@ def validate_read(text: str, title: str, paper: dict[str, Any] | None = None) ->
     motivation = sections["动机与核心创新"]
     if motivation and ("动机：" not in motivation or "核心创新：" not in motivation):
         errors.append("motivation section must contain 动机： and 核心创新： paragraphs")
-    motivation_chars = _cjk_count(motivation)
-    if motivation and not 200 <= motivation_chars <= 250:
-        errors.append("motivation and innovation must contain 200-250 Chinese characters")
     method = sections["方法"]
-    method_chars = _cjk_count(method)
-    if method and not 300 <= method_chars <= 400:
-        errors.append("method must contain 300-400 Chinese characters")
     if method and not re.search(r"\$(?:\$)?[^$]+\$(?:\$)?", method):
         errors.append("method must include at least one LaTeX formula and explain it")
-    experiment_chars = _cjk_count(sections["实验结果"])
-    if sections["实验结果"] and not 20 <= experiment_chars <= 150:
-        errors.append("experiment results must contain 20-150 Chinese characters")
-    pros_chars = _cjk_count(sections["优缺点总结"])
-    if sections["优缺点总结"] and not 20 <= pros_chars <= 100:
-        errors.append("strengths and limitations must contain 20-100 Chinese characters")
-    if _cjk_count(text) < 400:
-        errors.append("single-paper read.md is too short")
     return errors
 
 
@@ -471,9 +474,10 @@ def _validate_receipt(receipt: Any, item: dict[str, Any], read_path: Path, full_
     audit = receipt.get("deep_read_audit") if isinstance(receipt.get("deep_read_audit"), dict) else {}
     paper = item.get("paper") if isinstance(item.get("paper"), dict) else {}
     source_abstract = _source_abstract(paper)
+    fixed_abstract_zh = _fixed_abstract_zh(paper)
     fingerprints = _fingerprints(item)
-    if not source_abstract:
-        errors.append("source English abstract is missing; cannot validate complete Chinese translation")
+    if not source_abstract and not fixed_abstract_zh:
+        errors.append("source abstract is missing; cannot validate the Chinese abstract")
     if receipt.get("status") != "complete" or receipt.get("subagent_deep_read") is not True:
         errors.append("receipt must report complete dedicated deep reading")
     if clean(receipt.get("paper_id")) != clean(item.get("identity")) or _normalized_title(receipt.get("title")) != _normalized_title(paper.get("title")):
@@ -497,20 +501,6 @@ def _validate_receipt(receipt: Any, item: dict[str, Any], read_path: Path, full_
         errors.append("receipt full-text path mismatch")
     if int(audit.get("evidence_chars") or 0) < len(full_text):
         errors.append("receipt does not attest inspection of the complete extracted full text")
-    sentence_map = receipt.get("abstract_sentence_map") if isinstance(receipt.get("abstract_sentence_map"), list) else []
-    source_sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", source_abstract) if part.strip()]
-    translated = []
-    if len(sentence_map) != len(source_sentences):
-        errors.append("abstract translation must cover every source sentence")
-    else:
-        for source, row in zip(source_sentences, sentence_map):
-            chinese = clean(row.get("translation_zh")) if isinstance(row, dict) else ""
-            if not isinstance(row, dict) or clean(row.get("source_sha256")) != _sha256_text(source) or _translation_issue(chinese, source):
-                errors.append("abstract sentence translation/fingerprint is invalid")
-                break
-            translated.append(chinese)
-    if translated and re.sub(r"\s+", "", _section(read_path.read_text(encoding="utf-8"), "摘要")) != re.sub(r"\s+", "", "".join(translated)):
-        errors.append("read.md abstract must equal the complete mapped Chinese translation")
     return errors
 
 

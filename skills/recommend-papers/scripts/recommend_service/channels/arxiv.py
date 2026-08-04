@@ -11,6 +11,7 @@ from .fulltext_common import arxiv_html_policy, owner_matcher
 from .runtime import clean
 from ..http import bounded_request_policy, cooldown_remaining, get, receipt
 from ..storage import DATA_ROOT, METADATA_CACHE_ROOT
+from ..defaults import CACHE_POLICY, METADATA_CACHE_MAX_AGE_DAYS
 
 ID = "arxiv"
 SOURCE = "arXiv"
@@ -401,8 +402,8 @@ def fetch_metadata(spec: dict[str, Any]):
 
     return fetch_arxiv_cached(
         spec,
-        policy=clean(spec.get("_cache_policy") or "reuse"),
-        max_age_days=float(spec.get("_metadata_cache_max_age_days") or 7),
+        policy=clean(spec.get("_cache_policy") or CACHE_POLICY),
+        max_age_days=float(spec.get("_metadata_cache_max_age_days") or METADATA_CACHE_MAX_AGE_DAYS),
     )
 
 

@@ -10,6 +10,16 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .defaults import (
+    DEFAULT_ADAPTIVE_CHANNEL_MAXIMUM,
+    DEFAULT_ADAPTIVE_CHANNEL_MINIMUM,
+    DEFAULT_ARXIV_CATEGORIES,
+    DEFAULT_ARXIV_TRAILING_CALENDAR_MONTHS,
+    DEFAULT_BASELINE_VENUES,
+    DEFAULT_READING_PREFERENCE,
+    COMPREHENSIVE_PROFILE,
+    METADATA_ONLY_PROFILE,
+)
 from .http import get, receipt
 from .storage import (
     METADATA_CACHE_ROOT,
@@ -19,6 +29,7 @@ from .storage import (
     write_json,
 )
 from .channels import channel_for_spec
+from .channels.identifiers import ALL_IDS, canonical
 from .channels.registry import catalog_entries
 from .channels.runtime import (
     abstract_is_available_or_verified,
@@ -28,7 +39,7 @@ from .channels.runtime import (
 
 
 OPENSEARCH_NS = "http://a9.com/-/spec/opensearch/1.1/"
-DEFAULT_ARXIV_AI_CATEGORIES = ("cs.AI", "cs.LG", "stat.ML", "cs.CL", "cs.CV", "cs.IR", "cs.RO", "eess.SY", "cs.MA", "cs.NE")
+DEFAULT_ARXIV_AI_CATEGORIES = DEFAULT_ARXIV_CATEGORIES
 BIORXIV_RECHECK_DAYS = 3
 BIORXIV_RECHECK_MAX_AGE_DAYS = 1.0
 
@@ -163,16 +174,16 @@ def _assert_complete_preprint_rows(
         )
 
 
-def _preprint_shard_valid(
+def validate_preprint_shard(
     payload: Any,
     *,
     source: str,
     day: str,
     category: str | None = None,
-) -> bool:
+) -> tuple[bool, dict[str, Any]]:
     channel = channel_for_spec({"type": source})
     if not isinstance(payload, dict) or not isinstance(payload.get("papers"), list):
-        return False
+        return False, {"reason": "missing_or_invalid_payload"}
     try:
         _assert_complete_preprint_rows(
             payload["papers"],
@@ -180,13 +191,28 @@ def _preprint_shard_valid(
             expected_day=day,
             expected_category=category,
         )
-    except RuntimeError:
-        return False
-    valid, _audit = channel.validate_cache(
+    except RuntimeError as exc:
+        return False, {"reason": "incomplete_paper_metadata", "message": str(exc)[:500]}
+    valid, audit = channel.validate_cache(
         payload,
         {"day": day, "category": category},
     )
-    return valid
+    return valid, audit
+
+
+def _preprint_shard_valid(
+    payload: Any,
+    *,
+    source: str,
+    day: str,
+    category: str | None = None,
+) -> bool:
+    return validate_preprint_shard(
+        payload,
+        source=source,
+        day=day,
+        category=category,
+    )[0]
 
 
 def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -628,10 +654,11 @@ def _validated_workflow(plan: dict[str, Any], request_scope: dict[str, Any]) -> 
     mode = clean(raw.get("mode") or "comprehensive").lower()
     if mode not in WORKFLOW_MODES:
         raise ValueError(f"workflow.mode must be one of {sorted(WORKFLOW_MODES)}")
-    stop_after = clean(raw.get("stop_after") or ("metadata" if mode == "metadata_only" else "recommendation")).lower()
+    default_stop_after = METADATA_ONLY_PROFILE["stop_after"] if mode == "metadata_only" else COMPREHENSIVE_PROFILE["stop_after"]
+    stop_after = clean(raw.get("stop_after") or default_stop_after).lower()
     if stop_after not in STOP_AFTER_STAGES:
         raise ValueError(f"workflow.stop_after must be one of {sorted(STOP_AFTER_STAGES)}")
-    reading = clean(raw.get("reading_preference") or "auto").lower()
+    reading = clean(raw.get("reading_preference") or DEFAULT_READING_PREFERENCE).lower()
     if reading not in READING_PREFERENCES:
         raise ValueError(f"workflow.reading_preference must be one of {sorted(READING_PREFERENCES)}")
     if reading == "codex_fast" and raw.get("user_disabled_claude") is not True and raw.get("claude_unavailable") is not True:
@@ -662,6 +689,13 @@ def _validated_workflow(plan: dict[str, Any], request_scope: dict[str, Any]) -> 
     return normalized
 
 
+def _decision_channel_ids(value: Any) -> set[str]:
+    text = clean(value)
+    candidates = {canonical(text)}
+    candidates.update(canonical(token) for token in re.findall(r"[A-Za-z0-9]+", text))
+    return {item for item in candidates if item in ALL_IDS}
+
+
 def validate_plan(plan: Any) -> dict[str, Any]:
     if not isinstance(plan, dict) or not isinstance(plan.get("sources"), list) or not plan["sources"]:
         raise ValueError("Plan requires a non-empty sources array")
@@ -677,21 +711,29 @@ def validate_plan(plan: Any) -> dict[str, Any]:
     decisions = plan.get("channel_decisions")
     if not isinstance(decisions, list) or not decisions:
         raise ValueError("Plan requires channel_decisions")
+    included_channels: set[str] = set()
+    excluded_channels: set[str] = set()
     for index, decision in enumerate(decisions):
         if not isinstance(decision, dict) or clean(decision.get("decision")).lower() not in {"include", "exclude"} or not clean(decision.get("channel")) or not clean(decision.get("reason")):
             raise ValueError(f"channel_decisions[{index}] requires channel, include/exclude decision, and reason")
-    considered = {clean(item.get("channel")).lower() for item in decisions}
+        channel_ids = _decision_channel_ids(decision.get("channel"))
+        if clean(decision.get("decision")).lower() == "include" and not channel_ids:
+            raise ValueError(f"channel_decisions[{index}] includes an unsupported channel")
+        target = included_channels if clean(decision.get("decision")).lower() == "include" else excluded_channels
+        target.update(channel_ids)
     if workflow["mode"] == "comprehensive":
-        for baseline in ("neurips/nips", "iclr", "icml", "arxiv"):
-            aliases = {baseline}
-            if baseline == "neurips/nips":
-                aliases.update({"neurips", "nips"})
-            if not considered & aliases:
+        for baseline in (*DEFAULT_BASELINE_VENUES, "arxiv"):
+            if canonical(baseline) not in included_channels | excluded_channels:
                 raise ValueError(f"Baseline channel not considered: {baseline}")
+    selected_channels: set[str] = set()
     for index, source in enumerate(plan["sources"]):
         if not isinstance(source, dict) or clean(source.get("type")).lower() not in SUPPORTED_SOURCE_TYPES:
             raise ValueError(f"sources[{index}] has unsupported type")
         kind = clean(source.get("type")).lower()
+        selected_channel = canonical(source.get("venue_id") or source.get("venue")) if kind == "venue" else kind
+        if selected_channel not in ALL_IDS or (kind == "venue" and selected_channel in {"arxiv", "biorxiv"}):
+            raise ValueError(f"sources[{index}] has an unregistered channel")
+        selected_channels.add(selected_channel)
         if kind in {"arxiv", "biorxiv"} and (not date_text(source.get("start_date")) or not date_text(source.get("end_date"))):
             raise ValueError(f"sources[{index}] {kind} requires concrete start_date and end_date")
         if kind in {"arxiv", "biorxiv"} and any(key in source for key in ("limit", "max_results", "sample_limit")):
@@ -715,21 +757,28 @@ def validate_plan(plan: Any) -> dict[str, Any]:
                     f"sources[{index}].minimum_catalog_records is unsupported; "
                     "catalog completeness must come from the owning channel's structured exhaustion evidence"
                 )
+    for channel_id in sorted(selected_channels):
+        if channel_id not in included_channels:
+            raise ValueError(f"Selected source {channel_id} requires a matching include decision")
+        if channel_id in excluded_channels:
+            raise ValueError(f"Selected source {channel_id} conflicts with an exclude decision")
+    for channel_id in sorted(included_channels - selected_channels):
+        raise ValueError(f"Included channel {channel_id} requires a matching source")
     if workflow["mode"] == "comprehensive" and not request_scope["user_specified_time"] and not request_scope["user_specified_channels"]:
         as_of = date_text(request_scope.get("as_of_date"))
         if not as_of:
             raise ValueError("Default research scope requires request_scope.as_of_date")
         as_of_date = date.fromisoformat(as_of)
-        month = as_of_date.month - 6
+        month = as_of_date.month - DEFAULT_ARXIV_TRAILING_CALENDAR_MONTHS
         year = as_of_date.year
         if month <= 0:
             month += 12
             year -= 1
         trailing_start = date(year, month, min(as_of_date.day, calendar.monthrange(year, month)[1])).isoformat()
-        baseline_venues = {"neurips", "nips", "iclr", "icml"}
-        venue_ids = {clean(source.get("venue_id")).lower() for source in plan["sources"] if clean(source.get("type")).lower() == "venue"}
-        if not ({"neurips", "nips"} & venue_ids) or not {"iclr", "icml"}.issubset(venue_ids):
-            raise ValueError("Default research scope requires NeurIPS/NIPS, ICLR, and ICML sources")
+        baseline_venues = {canonical(value) for value in DEFAULT_BASELINE_VENUES}
+        venue_ids = {canonical(source.get("venue_id")) for source in plan["sources"] if clean(source.get("type")).lower() == "venue"}
+        if not baseline_venues.issubset(venue_ids):
+            raise ValueError("Default research scope requires every configured baseline venue")
         arxiv_sources = [source for source in plan["sources"] if clean(source.get("type")).lower() == "arxiv"]
         if len(arxiv_sources) != 1 or date_text(arxiv_sources[0].get("start_date")) != trailing_start or date_text(arxiv_sources[0].get("end_date")) != as_of:
             raise ValueError("Default research scope requires exactly one arXiv source covering the trailing six calendar months")
@@ -737,9 +786,9 @@ def validate_plan(plan: Any) -> dict[str, Any]:
             kind = clean(source.get("type")).lower()
             if kind == "venue" and source.get("latest_usable_year") is not True:
                 raise ValueError("Every default-scope conference must be resolved to its latest usable metadata year")
-        adaptive = [source for source in plan["sources"] if not (clean(source.get("type")).lower() == "venue" and clean(source.get("venue_id")).lower() in baseline_venues) and clean(source.get("type")).lower() != "arxiv"]
-        if not 1 <= len(adaptive) <= 3:
-            raise ValueError("Default research scope requires one to three topic-adaptive channels")
+        adaptive = [source for source in plan["sources"] if not (clean(source.get("type")).lower() == "venue" and canonical(source.get("venue_id")) in baseline_venues) and clean(source.get("type")).lower() != "arxiv"]
+        if not DEFAULT_ADAPTIVE_CHANNEL_MINIMUM <= len(adaptive) <= DEFAULT_ADAPTIVE_CHANNEL_MAXIMUM:
+            raise ValueError("Default research scope has an invalid topic-adaptive channel count")
         for source in adaptive:
             kind = clean(source.get("type")).lower()
             if kind != "venue" and (date_text(source.get("start_date")) != trailing_start or date_text(source.get("end_date")) != as_of):

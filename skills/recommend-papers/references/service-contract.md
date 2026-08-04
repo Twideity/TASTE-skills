@@ -1,10 +1,22 @@
 # Normal recommendation service contract
 
+## Contents
+
+- [Boundaries](#boundaries)
+- [Start or resume a run](#start-or-resume-a-run)
+- [Plan](#plan)
+- [Metadata](#metadata)
+- [Metadata scoring and shortlist](#metadata-scoring-and-shortlist)
+- [Full text](#full-text)
+- [Reading](#reading)
+- [Final ranking and completion](#final-ranking-and-completion)
+- [Evidence discipline](#evidence-discipline)
+
 ## Boundaries
 
 Use the backend only for normal paper discovery, metadata acquisition, shortlisting, full-text acquisition, reading, ranking, and run completion. The backend owns network behavior, channel parsing, validation, caching, and resumable state. Codex owns the research plan, title-and-abstract scores, evidence cards, synthesis, and the user-facing answer.
 
-Resolve `SERVICE` as `scripts/paper_service.py` relative to the installed `SKILL.md`. Resolve the command prefix once from `installation.json` in the skill work directory: `%LOCALAPPDATA%\TASTE\recommend-papers` on Windows, `~/Library/Application Support/TASTE/recommend-papers` on macOS, or `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers` on other systems. Use its exact `python` path, which belongs to the installer-created `taste` environment or its first available sequential suffix. The entry point performs the same handoff when invoked with another Python. Keep the prefix fixed, and use only backend-returned paths below this work directory. Do not guess or create an environment, install dependencies, migrate caches, or write inside the skill during a run. If the recorded runtime is missing or incomplete, tell the user to rerun the repository root `install.py` and stop. Start with:
+Resolve `SERVICE` as `scripts/paper_service.py` relative to the installed `SKILL.md`. Resolve the command prefix once from `installation.json` in the skill work directory: `%LOCALAPPDATA%/TASTE/recommend-papers` on Windows, `~/Library/Application Support/TASTE/recommend-papers` on macOS, or `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers` on other systems. Use its exact `python` path, which belongs to the installer-created `taste` environment or its first available sequential suffix. The entry point performs the same handoff when invoked with another Python. Keep the prefix fixed, and use only backend-returned paths below this work directory. Do not guess or create an environment, install dependencies, migrate caches, or write inside the skill during a run. If the recorded runtime is missing or incomplete, tell the user to rerun the repository root `install.py` and stop. Start with:
 
 ```text
 <python-prefix> <service> doctor
@@ -22,11 +34,13 @@ Create a run with:
 <python-prefix> <service> init-run [--mode MODE] [--question QUESTION] [--parent-run-dir COMPLETED_RUN]
 ```
 
-Use `inspect --run-dir <run-dir>` to inspect an existing run. It returns `status: stale` with a non-success exit when current channel validators reject the run's metadata cache. Continue only an active same-scope run whose `reuse_audit.reusable` is true and whose source receipts satisfy the current channel contracts. Never resume a `blocked`, `error`, or `temporarily_unresolved` run as a metadata source; create a new run and reacquire metadata when the audit is stale or a receipt lacks current channel-specific selection/exhaustion evidence. Use `--parent-run-dir` only for a completed run when a materially different question, corpus, date range, or ranking objective needs a child run.
+Use `inspect --run-dir <run-dir>` to inspect an existing run. It returns `status: stale` with a non-success exit when current channel validators reject any conference cache or arXiv/bioRxiv partition. Continue only an active same-scope run whose `reuse_audit.reusable` is true and whose source receipts satisfy the current channel contracts. Never resume a `blocked`, `error`, or `temporarily_unresolved` run as a metadata source; create a new run and reacquire metadata when the audit is stale or a receipt lacks current channel-specific selection/exhaustion evidence. A `blocked` state produced by `validate-reads` is not metadata reuse and may receive exactly the one same-run repair defined under Reading. Use `--parent-run-dir` only for a completed run when a materially different question, corpus, date range, or ranking objective needs a child run.
 
 The normal workflow uses these artifacts:
 
 ```text
+run.json
+continuation.json
 plan.json
 source_receipts/*.json
 metadata.json
@@ -34,8 +48,11 @@ metadata_scores.raw.json
 metadata_scores.json
 shortlist.json
 full_text_results.json
-read_artifacts.json or codex_fast_batches.json
+reading_mode.json
+reading_queue.json, claude_read_results.json, papers/<index>/read.md, papers/<index>/read_receipt.json, read_artifacts.json, and read.md (external-Claude branch)
+codex_fast_batches.json, codex_fast_batch_<1..3>.json, and codex_fast_batch_<1..3>_results.json (three-Codex branch)
 evidence_cards.jsonl
+evidence_cards.validated.json
 final_ranking.json
 recommendations.md
 ```
@@ -47,7 +64,7 @@ Write `<run-dir>/plan.json` with:
 - `request_scope.user_specified_time`, `request_scope.user_specified_channels`, and concrete ISO `request_scope.as_of_date`;
 - `workflow.mode`, `workflow.research_question`, `workflow.rationale`, `workflow.stop_after`, and `workflow.reading_preference`;
 - optional positive `workflow.shortlist_target` and `workflow.final_target`;
-- `channel_decisions`, each with `channel`, `decision` (`include` or `exclude`), and `reason`;
+- `channel_decisions`, each with `channel`, `decision` (`include` or `exclude`), and `reason`; every selected source must have a matching registered include decision, and every registered include decision must have a source;
 - a non-empty `sources` array;
 - `cache_policy` (`reuse`, `refresh`, or `only`) and optional `metadata_cache_max_age_days`.
 
@@ -133,7 +150,7 @@ Run:
 <python-prefix> <service> validate-reads --run-dir <run-dir>
 ```
 
-The backend creates one self-contained prompt and one fresh read-only Claude process per paper. The process may read only that paper's run/cache directories and returns structured output; the backend writes the two fixed run artifacts, rebinds deterministic paths and hashes, validates them against the exact full text, and reuses only fingerprint-matching reads. If validation fails, run `claude-reads --only-failed` once and validate again. Report any remaining failures.
+The backend creates one self-contained prompt and one fresh read-only Claude process per paper. The process may read only that paper's run/cache directories and returns structured output; the backend writes the two fixed run artifacts, rebinds deterministic paths and hashes, validates them against the exact full text, and reuses only fingerprint-matching reads. The per-paper timeout defaults to 360 seconds. Normal Codex calls must omit `--timeout`; do not pass a lower value unless the user explicitly requests it. If validation fails, run `claude-reads --only-failed` once in the same run and validate again, even though the first validation marked the run `blocked`. Report any remaining failures and do not start a second repair.
 
 ### Three-Codex fallback
 

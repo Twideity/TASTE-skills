@@ -19,7 +19,7 @@ Read only the references needed for the current stage:
 
 ## Runtime and safety
 
-Resolve `SERVICE` from this installed file's directory as `scripts/paper_service.py`; never search the workspace for another copy. Use only the interpreter recorded in the skill work directory's `installation.json`. The work directory is `%LOCALAPPDATA%\TASTE\recommend-papers` on Windows, `~/Library/Application Support/TASTE/recommend-papers` on macOS, and `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers` on other systems. The installer records its `taste`, `taste1`, or later sequential environment there; the service deterministically hands off to that exact interpreter. Keep it fixed for the run. All runtime configuration, caches, intermediate state, and run artifacts must remain below this work directory. Never guess or create an environment, install dependencies, migrate caches, or write inside the skill during normal use; if the recorded runtime is missing or incomplete, stop and instruct the user to rerun the repository root `install.py`.
+Follow the runtime resolution and safety rules in `service-contract.md` exactly. Resolve `SERVICE` only relative to this installed skill, use the interpreter recorded by the installer, and keep all runtime writes below the returned work/run directories. If that runtime is missing or incomplete, stop and tell the user to rerun the repository root `install.py`.
 
 Write only the current run artifacts required by `service-contract.md`; do not edit the skill or unrelated files.
 
@@ -30,13 +30,13 @@ Apply the precedence, mode, reuse, and conversation-state rules in `research-mod
 ## Workflow
 
 1. Run `doctor`; stop and report its diagnostic unless it returns `status: ok`. Inspect any known reusable run evidence and choose the mode and endpoint.
-2. When backend work is needed and no same-scope active run exists, run `init-run`, optionally with a completed parent, mode, and question. Use `catalog` for registered conference choices. A `blocked`, `error`, or `temporarily_unresolved` run is not an active run and must not be resumed as if it were one.
+2. When backend work is needed and no same-scope active run exists, run `init-run`, optionally with a completed parent, mode, and question. Use `catalog` for registered conference choices. Do not resume a run blocked by metadata acquisition, metadata reuse, or source coverage; the single reading-repair exception is in step 7.
 3. For a new run, write and review the plan, then run `metadata`; for a same-scope active run, continue from its first incomplete stage only when `inspect` reports `reuse_audit.reusable: true` and its source receipts still satisfy the current channel contracts. If the audit is stale or a receipt lacks a required current selection/exhaustion field, create a new run and reacquire metadata. If a command yields a live session, wait on that same process until its final receipt.
 4. Inspect every source receipt. Require complete coverage and the channel-specific exhaustion proof; treat transient failures as unresolved, never as absence. Do not continue past weak coverage.
 5. For a metadata endpoint, run `finish-stage --stage metadata`. Otherwise score every metadata identity using only title and abstract, run `shortlist`, and finish there if requested.
 6. When stronger evidence is needed, run `fulltext` for every shortlisted paper. Treat cooldown/challenge results as temporary. Finish at `fulltext` when requested.
 7. Select the reading branch from the whole conversation before dispatch:
-   - Default: run `prepare-reads`, `claude-reads --workers 16`, and `validate-reads`. Give each paper one fresh external Claude process through the bounded pool. Retry failed validations once with `--only-failed`; report remaining failures.
+   - Default: run `prepare-reads`, `claude-reads --workers 16`, and `validate-reads`. Omit `--timeout` so the 360-second default applies; do not pass a shorter timeout unless the user explicitly requests it. Give each paper one fresh external Claude process through the bounded pool. A failed validation may mark the run `blocked`; retry its failed papers once in that same run with `--only-failed`, validate again, then report remaining failures.
    - Proven Claude unavailable or explicitly disabled: run `prepare-fast-read-batches`, start exactly three Codex subagents for the three manifests, and merge their complete batch evidence. Do not run or emulate the per-paper Claude artifact path.
 8. Finish at `reading` when requested. For recommendations, create one evidence card per successfully acquired full text, reread close calls, run `finalize`, write the cross-paper synthesis, and run `complete`.
 

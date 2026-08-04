@@ -9,10 +9,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from .defaults import DEFAULT_CLAUDE_TIMEOUT_SECONDS, DEFAULT_CLAUDE_WORKERS
 from .metadata import clean
 from .storage import now_iso, read_json, require_run, stable_hash, update_run, write_json, write_text
 
 MAX_CLAUDE_CONCURRENCY = 16
+if not 1 <= DEFAULT_CLAUDE_WORKERS <= MAX_CLAUDE_CONCURRENCY:
+    raise RuntimeError("Default Claude workers must be between 1 and 16")
 _READER_SECRET_ENV = {
     "OPENREVIEW_USERNAME", "OPENREVIEW_PASSWORD",
     "RECOMMEND_PAPERS_OPENREVIEW_ENV_FILE",
@@ -32,24 +35,12 @@ _READER_OUTPUT_SCHEMA = {
                 "source": {"type": "string"},
                 "subagent_deep_read": {"type": "boolean"},
                 "article_markdown_path": {"type": "string"},
-                "abstract_sentence_map": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "source_sha256": {"type": "string"},
-                            "translation_zh": {"type": "string"},
-                        },
-                        "required": ["source_sha256", "translation_zh"],
-                        "additionalProperties": False,
-                    },
-                },
                 "deep_read_audit": {"type": "object"},
             },
             "required": [
                 "status", "paper_id", "title", "source",
                 "subagent_deep_read", "article_markdown_path",
-                "abstract_sentence_map", "deep_read_audit",
+                "deep_read_audit",
             ],
             "additionalProperties": True,
         },
@@ -229,7 +220,7 @@ def _run_one(claude: str, item: dict[str, Any], timeout_sec: int, repair_suffix:
         }
 
 
-def run_claude_reads(run_dir: Path, *, timeout_sec: int = 1800, only_failed: bool = False, workers: int = MAX_CLAUDE_CONCURRENCY) -> dict[str, Any]:
+def run_claude_reads(run_dir: Path, *, timeout_sec: int = DEFAULT_CLAUDE_TIMEOUT_SECONDS, only_failed: bool = False, workers: int = DEFAULT_CLAUDE_WORKERS) -> dict[str, Any]:
     directory = require_run(run_dir)
     plan = read_json(directory / "plan.json", {})
     if not isinstance(plan, dict) or read_json(directory / "metadata.json", {}).get("plan_fingerprint") != stable_hash(plan):

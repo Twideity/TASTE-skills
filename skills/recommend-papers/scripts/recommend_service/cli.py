@@ -5,13 +5,15 @@ import importlib.util
 import json
 import os
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .credentials import openreview_settings
-from .claude_reads import claude_status, run_claude_reads
-from .metadata import catalog, clean
+from .claude_reads import MAX_CLAUDE_CONCURRENCY, claude_status, run_claude_reads
+from .defaults import DEFAULT_CLAUDE_TIMEOUT_SECONDS, DEFAULT_CLAUDE_WORKERS
+from .metadata import DEFAULT_ARXIV_AI_CATEGORIES, catalog, clean, validate_preprint_shard
 from .channels import channel_for_spec
 from .pipeline import build_shortlist, complete, finalize, finish_stage, run_fulltext, run_metadata
 from .reading_artifacts import prepare_fast_batches, prepare_reads, validate_reads
@@ -139,22 +141,77 @@ def _metadata_reuse_audit(root: Path) -> dict[str, Any]:
     audits = []
     for item in source_receipts:
         source = item.get("source") if isinstance(item, dict) and isinstance(item.get("source"), dict) else {}
-        if clean(source.get("type")).lower() != "venue":
-            audits.append({"venue": clean(source.get("venue_id") or source.get("venue")), "reusable": True, "reason": "non_venue_source"})
-            continue
         effective_source = item.get("effective_source") if isinstance(item.get("effective_source"), dict) else source
-        venue = clean(source.get("venue_id") or source.get("venue"))
+        source_type = clean(source.get("type")).lower()
+        channel_id = clean(source.get("venue_id") or source.get("venue") or source_type).lower()
         if clean(item.get("status")).lower() == "authoritative_empty":
-            audits.append({"venue": venue, "reusable": True, "reason": "authoritative_empty"})
+            audits.append({"channel": channel_id, "venue": channel_id, "reusable": True, "reason": "authoritative_empty"})
+            continue
+        if clean(item.get("status")).lower() != "complete":
+            audits.append({
+                "channel": channel_id,
+                "venue": channel_id,
+                "reusable": False,
+                "reason": "source_receipt_not_complete",
+            })
             continue
         try:
             channel = channel_for_spec(source)
+            if source_type in {"arxiv", "biorxiv"}:
+                start = date.fromisoformat(clean(effective_source.get("start_date")))
+                end = date.fromisoformat(clean(effective_source.get("end_date")))
+                if end < start:
+                    raise ValueError("metadata source end_date precedes start_date")
+                days = []
+                cursor = start
+                while cursor <= end:
+                    days.append(cursor.isoformat())
+                    cursor += timedelta(days=1)
+                categories = (
+                    [clean(value) for value in effective_source.get("categories") or DEFAULT_ARXIV_AI_CATEGORIES if clean(value)]
+                    if source_type == "arxiv" else [""]
+                )
+                failures = []
+                partition_count = 0
+                for category in categories:
+                    for day in days:
+                        partition_count += 1
+                        cache_path = channel.metadata_partition_cache_path(category, day) if category else channel.metadata_partition_cache_path(day)
+                        payload = read_json(cache_path, {})
+                        valid, cache_audit = validate_preprint_shard(
+                            payload,
+                            source=source_type,
+                            day=day,
+                            category=category or None,
+                        )
+                        reusable = bool(
+                            valid
+                            and payload.get("complete") is True
+                            and payload.get("provisional") is not True
+                        )
+                        if not reusable and len(failures) < 10:
+                            failures.append({
+                                "cache_path": str(cache_path),
+                                "day": day,
+                                **({"category": category} if category else {}),
+                                "cache_audit": cache_audit,
+                            })
+                audits.append({
+                    "channel": channel.id,
+                    "venue": channel.id,
+                    "reusable": not failures,
+                    "reason": "current_channel_contract" if not failures else "metadata_partition_contract_mismatch",
+                    "partition_count": partition_count,
+                    **({"failures": failures} if failures else {}),
+                })
+                continue
             cache_info = item.get("cache") if isinstance(item.get("cache"), dict) else {}
             cache_path = clean(cache_info.get("cache_path"))
             cache_payload = read_json(Path(cache_path), {}) if cache_path else {}
             valid, audit = channel.validate_cache(cache_payload, effective_source)
             audits.append({
-                "venue": venue,
+                "channel": channel.id,
+                "venue": channel.id,
                 "year": (effective_source.get("years") or [None])[0],
                 "reusable": bool(valid),
                 "reason": "current_channel_contract" if valid else "metadata_cache_contract_mismatch",
@@ -163,7 +220,8 @@ def _metadata_reuse_audit(root: Path) -> dict[str, Any]:
             })
         except (KeyError, TypeError, ValueError) as exc:
             audits.append({
-                "venue": venue,
+                "channel": channel_id,
+                "venue": channel_id,
                 "reusable": False,
                 "reason": "metadata_reuse_audit_error",
                 "error_type": type(exc).__name__,
@@ -173,7 +231,7 @@ def _metadata_reuse_audit(root: Path) -> dict[str, Any]:
         "reusable": not stale,
         "status": "complete" if not stale else "stale",
         "sources": audits,
-        "reasons": [f"{item.get('venue')}: {item.get('reason')}" for item in stale],
+        "reasons": [f"{item.get('channel') or item.get('venue')}: {item.get('reason')}" for item in stale],
     }
 
 
@@ -289,8 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     prepare.add_argument("--run-dir", type=Path, required=True)
     claude_reads = sub.add_parser("claude-reads")
     claude_reads.add_argument("--run-dir", type=Path, required=True)
-    claude_reads.add_argument("--timeout", type=int, default=1800)
-    claude_reads.add_argument("--workers", type=int, default=16, help="Claude concurrency, capped at 16")
+    claude_reads.add_argument("--timeout", type=int, default=DEFAULT_CLAUDE_TIMEOUT_SECONDS)
+    claude_reads.add_argument("--workers", type=int, default=DEFAULT_CLAUDE_WORKERS, help=f"Claude concurrency, capped at {MAX_CLAUDE_CONCURRENCY}")
     claude_reads.add_argument("--only-failed", action="store_true")
     fast_batches = sub.add_parser("prepare-fast-read-batches")
     fast_batches.add_argument("--run-dir", type=Path, required=True)
