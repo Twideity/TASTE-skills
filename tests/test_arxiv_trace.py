@@ -131,7 +131,9 @@ def test_comparison_search_keeps_separate_grids_under_a_shared_caption_separate(
     <table class="ltx_tabular"><tr><td>SFT</td><td>5</td></tr></table>
     <table class="ltx_tabular"><tr><td>OPD</td><td>7</td></tr></table></figure>"""
     serve(monkeypatch, body=HTML.replace("</article>", extra + "</article>"))
-    assert not arxiv_trace.trace(PAPER, ["SFT", "OPD"], tables=[])["exhibits"]
+    result = arxiv_trace.trace(PAPER, ["SFT", "OPD"], tables=[])
+    assert not result["exhibits"]
+    assert result["caption_matches"] == [{"url": URL + "v2#T3", "caption": "SFT and OPD results"}]
     only, = arxiv_trace.trace(PAPER, ["OPD"], tables=[])["exhibits"]
     assert only["tables"] == [[["OPD", "7"]]]
 
@@ -183,6 +185,16 @@ def test_unpaired_captions_are_exposed_without_joining_them_to_data(monkeypatch)
     assert not exhibit["caption"] and exhibit["unassigned_captions"] == ["Table 2: 1", "Table 3: Caption"]
     assert not arxiv_trace.trace(PAPER, ["Selected"], tables=[], references=True)["papers"]
     assert arxiv_trace.trace(PAPER, [], tables=["2"])["status"] == "unavailable"
+
+
+def test_caption_and_standalone_grid_in_one_minipage(monkeypatch):
+    panel = """<div class="ltx_minipage"><figure id="TX"><figcaption>
+    <span class="ltx_tag">Table S4:</span>Matched latency</figcaption></figure>
+    <div><table class="ltx_tabular"><tr><td>Control</td><td>7</td></tr></table></div></div>"""
+    for content, linked in ((panel, True), (panel.replace("<div><table", "<div>Separate result<table"), False)):
+        serve(monkeypatch, body=HTML.replace("</article>", content + "</article>"))
+        item, = arxiv_trace.trace(PAPER, [], tables=["S4"])["exhibits"]
+        assert item.get("tables", []) == ([[["Control", "7"]]] if linked else [])
 
 
 def test_latexml_span_grid_preserves_its_grouped_headers(monkeypatch):

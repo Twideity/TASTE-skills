@@ -134,6 +134,18 @@ def _exhibit_parts(figure):
     if not any(_table_label(c) for c in captions):
         nodes = [n for n in nodes if n.name in ("table", "figcaption")]
     grids = [n for n in nodes if n.name != "figcaption"]
+    # LaTeXML also renders a numbered caption and its table as the two
+    # children of a minipage. Only bind a following grid with no other content.
+    panel = figure.parent
+    if not grids and len(captions) == 1 and _table_label(captions[0]) and "ltx_minipage" in panel.get("class", []):
+        children = panel.find_all(recursive=False)
+        if len(children) == 2 and children[0] is figure:
+            body = children[1]
+            tables = [body] if body.name == "table" else body.select("table.ltx_tabular")
+            if (len(tables) == 1 and "ltx_tabular" in tables[0].get("class", [])
+                    and not body.select_one("figure, figcaption")
+                    and panel.get_text(strip=True) == figure.get_text(strip=True) + tables[0].get_text(strip=True)):
+                grids = tables
     if len(captions) > 1 and grids:
         # Pair only explicit alternating grids and numbered captions. Link to the
         # source grid ID because the surrounding figure can cover several tables.
@@ -240,6 +252,9 @@ def trace(identifier, terms, tables=None, *, references=False):
                     selected.add(key)
                     matched_grids.setdefault(key, []).append(grid)
         table_search = {"table_search": {"terms": list(terms), "tables_searched": searched}}
+        caption_matches = [entry for entry in index if labels and all(label in _fold(entry["caption"]) for label in labels)]
+        if caption_matches:
+            table_search["caption_matches"] = caption_matches
         if not selected and not references:
             table_search["tables"] = index  # Published method names may differ from the row labels.
         terms = ()
@@ -317,6 +332,7 @@ def trace(identifier, terms, tables=None, *, references=False):
             grids = matched_grids[anchor]
         unassigned = (figure.find_all("figcaption", recursive=False) if grids and caption is None else [])
         link_nodes = ([caption, *grids] if table_search or anchor != figure["id"] or unassigned
+                      or any(grid.find_parent("figure") is not figure for grid in grids)
                       else [figure])
         if all_references or (not table_search and figure["id"] in selected):
             link_nodes.extend(unassigned)
