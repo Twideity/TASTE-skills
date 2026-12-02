@@ -8,6 +8,7 @@ CONFERENCE_IDS = (
     "iccv", "www", "cvpr", "acl", "ijcai", "eccv", "emnlp",
 )
 ALIASES = {
+    "openreviewsubmissions": "openreview_submissions",
     "nips": "neurips",
     "sigkdd": "kdd",
     "thewebconference": "www",
@@ -15,7 +16,7 @@ ALIASES = {
     "webconference": "www",
     "webconf": "www",
 }
-ALL_IDS = (*CONFERENCE_IDS, "arxiv", "biorxiv")
+ALL_IDS = (*CONFERENCE_IDS, "arxiv", "biorxiv", "europepmc", "openreview_submissions", "journal")
 
 
 def canonical(value: Any) -> str:

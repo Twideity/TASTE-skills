@@ -1,367 +1,59 @@
 # TASTE Skills
 
-English | [中文](#中文说明)
+`recommend-papers` helps Codex discover papers, read original sources and compare their evidence. Its local Python commands retrieve papers from scholarly services, verify their identity and version, and cache the results. Codex reads the papers by default. The optional external reader uses a separately installed and authenticated Claude CLI.
 
-This repository contains `recommend-papers`, a standalone Codex skill for exhaustive scholarly metadata discovery, dual-mode full-text reading, reranking, and evidence-backed recommendations.
+## Install
 
-The backend crawls and normalizes paper metadata, acquires and caches full text, runs TASTE-style external Claude readers by default, validates reading artifacts, and maintains resumable workflow state. Codex handles research scoping, source selection, title-and-abstract scoring, final ranking, and synthesis.
+The complete skill lives in `skills/recommend-papers/`. It includes its installer, Python requirements and acquisition code. Install with Python 3.10 or newer and internet access for the package downloads. All default commands run locally and contact scholarly sources directly.
 
-## Quick start
+If a skill installer has already copied the folder into your skills directory, open that copied folder and run its own installer. For example, on macOS or Linux:
 
-### 1. Install
-
-From the repository root, run:
-
-```bash
-python install.py
+```sh
+cd ~/.codex/skills/recommend-papers
+python3 install.py
+python3 scripts/paper_service.py doctor
 ```
 
-The installer finds Python 3.10+, creates a private virtual environment named `taste` in the skill work directory, installs dependencies, records the exact environment, registers the skill under `$HOME/.agents/skills`, and runs diagnostics. Existing managed installations are reused; conflicting skill installations are preserved under the same work directory.
+To install from a checkout instead, run the same installer through the repository entry point:
 
-In Codex, use `/skills` or type `$recommend-papers`. Restart Codex if the installed skill does not appear.
-
-### 2. Configure OpenReview
-
-Configuring an OpenReview account makes it easier to crawl papers through OpenReview. Open this file:
-
-```text
-<work-root>/config/read.env
+```sh
+git clone https://github.com/Twideity/TASTE-skills.git
+cd TASTE-skills
+python3 install.py
+python3 skills/recommend-papers/scripts/paper_service.py doctor
 ```
 
-```dotenv
-OPENREVIEW_USERNAME=your-account@example.com
-OPENREVIEW_PASSWORD=your-password
-```
+On Windows, use `py -3` in place of `python3`. On Linux distributions that package `venv` separately, install the matching Python venv package first.
 
-Leave both values empty to use anonymous OpenReview access.
+Both entry points create or reuse a private `taste` virtual environment and record its interpreter in `installation.json`. The installer inside the skill folder sets up that copy in place, including in a custom skills directory. The repository installer also registers the skill under `~/.agents/skills` and backs up a conflicting installation. Keep the checkout at the same location because the registered skill normally links to it. To update from Git, pull changes there and rerun the repository installer.
 
-### 3. Use the skill
+Work directories:
 
-Start a new Codex task and ask, for example:
-
-```text
-$recommend-papers 调研能够提升具身智能体长期任务规划能力的论文，重点关注可迁移的方法和评测设计。
-```
-
-Or:
-
-```text
-$recommend-papers Find and deeply compare recent papers on retrieval-augmented agents for scientific discovery. Recommend 15 papers and explain which methods are most reusable.
-```
-
-The user does not need to specify every setting. For a comprehensive review, omitted settings use the documented defaults. For a focused question or follow-up, Codex may choose a smaller justified scope, reuse prior run artifacts and caches, and stop as soon as the requested evidence is sufficient.
-
-### 4. Enable Claude deep reading (optional)
-
-Claude is optional. After installing and signing in to Claude CLI, the skill uses the first method by default: one fresh external Claude per paper, with at most 16 running simultaneously. For large reading jobs, prefer an inexpensive API because every paper requires a separate Claude call. Step 5 can verify whether Claude is available.
-
-If you do not want to configure or pay for Claude, say:
-
-```text
-Do not use Claude for deep reading in this conversation. Use exactly three Codex subagents to read three balanced paper batches directly.
-```
-
-That choice remains active throughout the current Codex conversation until you explicitly ask to use Claude again. See [Choose the deep-reading method](#choose-the-deep-reading-method) for the exact behavior of both methods.
-
-### 5. Run diagnostics (optional)
-
-macOS:
-
-```bash
-SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-python3 "$SERVICE" doctor
-```
-
-Linux:
-
-```bash
-SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-python3 "$SERVICE" doctor
-```
-
-Windows PowerShell equivalent:
-
-```powershell
-$service = Join-Path $HOME ".agents\skills\recommend-papers\scripts\paper_service.py"
-python $service doctor
-```
-
-Continue only when the output includes:
-
-```json
-{
-  "status": "ok",
-  "python_version_supported": true,
-  "standalone": true
-}
-```
-
-## Default behavior
-
-Defaults are fallbacks rather than minimums. Each turn may independently customize research mode, sources, dates, categories, shortlist/recommendation counts, cache policy, reading backend, scoring priorities, output language, and stopping stage. Follow-up directions can create child runs that link prior evidence without copying or mutating it.
-
-- The top 100 papers enter full-text acquisition and deep reading; the final 20 are recommended.
-- Default sources are the latest complete usable year of NeurIPS, ICLR, and ICML, plus arXiv. arXiv covers the trailing six calendar months across `cs.AI`, `cs.LG`, `stat.ML`, `cs.CL`, `cs.CV`, `cs.IR`, `cs.RO`, `eess.SY`, `cs.MA`, and `cs.NE`. Codex also selects one to three additional sources based on the topic.
-- Other built-in sources include SIGKDD/KDD, SIGIR, CIKM, AAAI, ICCV, WWW, CVPR, ACL, IJCAI, ECCV, EMNLP, and bioRxiv.
-- Full texts are downloaded in parallel from official sources. Temporary failures are retried automatically, and papers whose full text remains unavailable are reported clearly.
-- Deep reading uses Claude CLI by default. If Claude is unavailable or explicitly disabled, Codex subagents read balanced paper batches directly.
-
-Users may override the shortlist count, final recommendation count, explicit sources, categories, date range, and ranking priorities in the request.
-
-## Choose the deep-reading method
-
-The skill supports exactly two deep-reading methods:
-
-1. **External Claude per paper (default).** Each paper is assigned to a fresh external Claude CLI process that follows the original TASTE Reading contract. At most 16 Claude processes run simultaneously; each completion immediately starts the next queued paper. Every paper produces its own validated Chinese `read.md` and receipt, so this method provides the strongest per-paper audit trail.
-2. **Three direct Codex batches.** Use this when Claude is unavailable or the user explicitly rejects the first method. All papers are divided as evenly as possible across exactly three Codex subagents. Each subagent directly reads every PDF in its assigned batch as quickly as practical. This mode does not run the per-paper Claude workflow and does not create per-paper `read.md` artifacts; it favors lower waiting time under Codex's three-subagent limit.
-
-To disable the first method for the current Codex conversation, say:
-
-```text
-Do not use Claude for deep reading in this conversation. Use exactly three Codex subagents to read three balanced paper batches directly.
-```
-
-## Workflow
-
-1. `doctor` reports Python/dependency readiness plus OpenReview and Claude access modes without writing runtime artifacts.
-2. `init-run` creates one persistent run; follow-ups may pass a parent run, research mode, and new question.
-3. Codex interprets the research request, resolves dates and channels, and writes `plan.json`.
-4. `metadata` exhaustively acquires or reuses metadata and writes one receipt per source plus `metadata.json`.
-5. Codex scores every paper using title and abstract only. `shortlist` validates complete score coverage and selects the top 100 by default.
-6. `fulltext` tries each shortlisted paper's channel-owned official and fallback routes, validates shared body/title/author signals plus channel-specific provenance and identifiers, and caches only accepted artifacts under that channel. Public PDF availability is not guaranteed; remaining gaps are reported.
-7. Default mode runs `prepare-reads`, then `claude-reads`; up to 16 read-only external Claude processes run at once and each completion immediately starts the next paper. The backend writes each returned Chinese `read.md` and bound receipt to the fixed run paths.
-8. `validate-reads` validates those Claude artifacts and permits one parallel fresh-Claude repair pass for failures.
-9. If Claude is unavailable or forbidden, `prepare-fast-read-batches` creates exactly three balanced manifests and Codex sends exactly three direct batch-reading subagents; this skips the preceding per-paper artifact path.
-10. Codex produces a full-text evidence card and new two-dimensional score for every acquired paper.
-11. `finalize` validates complete evidence coverage and arithmetic, reranks all deeply read papers, and selects the top 20 by default.
-12. Codex writes the cross-paper synthesis. `complete` verifies the final artifacts and marks the run complete.
-
-The stages are composable: metadata-only, shortlist, full-text, reading, and recommendation endpoints are supported. The backend blocks only the requirements of the selected endpoint and prevents stale or mismatched evidence reuse.
-
-## Work directory
-
-The repository is read-only at runtime. The skill keeps its environment, configuration, caches, intermediate state, and run artifacts under one platform-native work directory:
-
-- Windows: `%LOCALAPPDATA%\TASTE\recommend-papers`
 - macOS: `~/Library/Application Support/TASTE/recommend-papers`
-- Other systems: `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers`
+- Windows: `%LOCALAPPDATA%/TASTE/recommend-papers`
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers`
 
-```text
-<work-root>/
-├── taste/ (or taste1, taste2, ...)
-├── config/read.env
-├── cache/
-│   ├── metadata/<channel>/...
-│   └── fulltext/<channel>/<paper-identity-hash>/...
-├── runs/<UTC-run-id>/
-├── state/
-│   ├── arxiv-staging/
-│   ├── biorxiv-staging/
-│   ├── venue-staging/
-│   └── http/
-└── installation.json
+For authenticated OpenReview access, configure `OPENREVIEW_USERNAME` and `OPENREVIEW_PASSWORD` in `<work-root>/config/read.env`. Empty values use anonymous public access. Do not copy credentials into plans, reports or source repositories.
+
+## Use through Codex
+
+Invoke `$recommend-papers` with your research question, date range if relevant, and the comparison or decision you care about. Codex screens broadly before selecting originals and reports in the conversation by default. The [skill entry point](skills/recommend-papers/SKILL.md) links to [discovery and reading commands](skills/recommend-papers/references/research-modes.md) and the [optional managed workflow](skills/recommend-papers/references/service-contract.md).
+
+The installed `scripts/paper_service.py` selects the managed interpreter recorded by the installer. Use `--help` for commands and `doctor` for runtime diagnosis.
+
+## Validation and development
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
 ```
 
-Cache policy can be `reuse` (prefer valid cached data), `refresh` (fetch again), or `only` (never use the network). Cached metadata and full text are validated before reuse. Identity-bound partial records remain resumable and only missing content is supplemented; a complete cache is reused directly without a supplementation step.
+Use the managed environment's Python for an existing installation. `pytest` is a development dependency: it runs both unittest classes and pytest functions. Unittest discovery alone does not execute the whole suite. Tests cover observable acquisition, identity, version, query, reader-context and artifact-consistency behavior. Scientific quality additionally requires primary-source checks and task-level evaluation; a higher test count does not establish a better review.
 
-## Repository structure
+Runtime acquisition writes only under the managed work directory. Source, cache hashes, original PDFs, bounded retries, shared cooldowns and public-submission safeguards are retained. Do not bypass challenges with another client or change a user's provider to recover from an error.
 
-```text
-environment.yml
-install.py
-requirements.txt
-skills/recommend-papers/
-├── SKILL.md
-├── agents/openai.yaml
-├── references/
-│   ├── defaults.json
-│   ├── channel-contracts.md
-│   ├── research-modes.md
-│   ├── scoring-rubric.md
-│   └── service-contract.md
-└── scripts/
-    ├── paper_service.py
-    ├── runtime_layout.py
-    └── recommend_service/
-```
+## 中文说明
 
-- `SKILL.md` controls Codex behavior and the mandatory workflow.
-- `references/` contains defaults, channel ownership, multi-turn modes, scoring rules, and the service contract. `SKILL.md` loads each one only for the stage that needs it.
-- `scripts/recommend_service/` is the deterministic crawler, cache, acquisition, validation, and state backend.
-- Codex coordinates the workflow; external Claude processes produce default per-paper analyses, while the no-Claude fallback uses exactly three direct Codex batch readers.
-
-## License
+在对话中用 `$recommend-papers` 说明研究问题。宽范围调研优先减少遗漏，初筛保留有待核查的工作；涉及关键判断时回到原文、附录或作者代码，给出发表时间、团队、证据和适用范围。需要保存进度或输出排序时，可以使用托管工作流。
 
 Released under the [MIT License](LICENSE).
-
----
-
-<a id="中文说明"></a>
-
-# 中文说明
-
-本仓库包含独立的 Codex 论文推荐技能 `recommend-papers`。它能够完成学术元数据发现、全文获取、逐篇深度阅读、全文后重新排名和带证据的最终推荐。
-
-后端负责论文元数据抓取与标准化、全文获取与缓存、阅读产物验证以及可恢复的工作流状态管理；Codex负责研究范围理解、渠道选择、标题摘要初筛、逐篇全文分析、最终排名及综合汇报。
-
-## 快速开始
-
-### 1. 一键安装
-
-在仓库根目录运行：
-
-```bash
-python install.py
-```
-
-安装器会自动寻找Python 3.10以上版本，在skill工作目录内创建名为`taste`的私有虚拟环境。随后安装器会安装依赖、记录实际环境、注册到`$HOME/.agents/skills`并运行诊断。已有正确安装会直接复用；冲突skill安装会保存在同一工作目录内。
-
-在Codex中使用`/skills`或输入`$recommend-papers`。安装后如未显示，请重启Codex。
-
-### 2. 配置OpenReview账户
-
-配置OpenReview账户方便通过openreview爬取文章。请打开该文件：
-
-```text
-<工作目录>/config/read.env
-```
-
-```dotenv
-OPENREVIEW_USERNAME=your-account@example.com
-OPENREVIEW_PASSWORD=your-password
-```
-
-两项留空时使用OpenReview匿名访问。
-
-### 3. 使用skill
-
-新建一个Codex任务，例如输入：
-
-```text
-$recommend-papers 调研能够提升具身智能体长期任务规划能力的论文，重点关注可迁移的方法和评测设计。
-```
-
-也可以明确要求数量、日期、渠道或评分重点：
-
-```text
-$recommend-papers 调研最近两年的多模态RAG论文，深读前50篇，最终推荐15篇，重点比较评测设计。
-```
-
-用户不必指定时间和渠道。综合调研在两者都未指定时使用文档默认范围；聚焦问题或追问可以选择更小且有依据的范围，并复用已有证据。
-
-### 4. 启用Claude精读（可选）
-
-Claude不是必需依赖。安装并登录Claude CLI后，skill默认使用第一种精读方式：每篇论文启动一个全新的外部Claude，最多同时运行16个。大量精读时，每篇论文都会产生一次独立Claude调用，最好使用便宜的API。第5步可以检查Claude是否可用。
-
-如果不想配置或付费使用Claude，直接说：
-
-```text
-本次对话不要使用 Claude 精读，全部改用三个 Codex subagent 分批直接阅读。
-```
-
-该选择会在当前整个Codex对话中持续生效，直到用户明确要求恢复Claude精读。两种方式的完整差异见[选择精读方式](#选择精读方式)。
-
-### 5. 运行诊断（可选）
-
-macOS：
-
-```bash
-SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-python3 "$SERVICE" doctor
-```
-
-Linux：
-
-```bash
-SERVICE="$HOME/.agents/skills/recommend-papers/scripts/paper_service.py"
-python3 "$SERVICE" doctor
-```
-
-Windows PowerShell等价命令：
-
-```powershell
-$service = Join-Path $HOME ".agents\skills\recommend-papers\scripts\paper_service.py"
-python $service doctor
-```
-
-必须看到：
-
-```json
-{
-  "status": "ok",
-  "python_version_supported": true,
-  "standalone": true
-}
-```
-
-## 默认设置
-
-默认值只是未指定设置的兜底值，不是最低要求。每一轮都可分别调整研究模式、渠道、日期、分类、初筛/推荐数量、缓存策略、阅读后端、评分重点、输出语言和停止阶段。后续方向可以创建链接上一轮证据的子任务，不复制或修改上一轮产物。
-
-- 排名前100篇进入全文下载和精读，最终推荐前20篇。
-- 默认调研渠道为最新完整可用年份的 NeurIPS、ICLR、ICML，以及 arXiv。arXiv 时间限制为最近六个日历月，默认分类包括 `cs.AI`、`cs.LG`、`stat.ML`、`cs.CL`、`cs.CV`、`cs.IR`、`cs.RO`、`eess.SY`、`cs.MA`、`cs.NE`。Codex还会根据主题增加1–3个其他渠道。
-- skill 内置渠道还包括 SIGKDD/KDD、SIGIR、CIKM、AAAI、ICCV、WWW、CVPR、ACL、IJCAI、ECCV、EMNLP、bioRxiv。
-- 全文会从官方渠道并行下载；临时失败会自动重试，最终仍无法获取的论文会明确报告。
-- 精读默认使用Claude CLI；Claude不可用或用户明确禁用时，改由Codex subagent分批直接阅读。
-
-用户可在请求中覆盖初筛数量、最终推荐数量、渠道、分类、日期和排名侧重点。
-
-## 选择精读方式
-
-本skill只支持以下两种精读方式：
-
-1. **逐篇外部Claude精读（默认）。** 每篇论文启动一个全新的外部Claude CLI进程，完全执行原TASTE Reading的单篇精读规范；同时最多运行16个Claude，任一完成后立即补入下一篇。每篇分别生成经过验证的中文`read.md`和回执，逐篇可审计性最强。
-2. **三个Codex subagent直接分批阅读。** Claude不可用或用户明确拒绝第一种方式时使用。系统把全部待读论文尽量平均分成三份，恰好交给三个Codex subagent；每个subagent直接、尽快阅读自己那批PDF。此方式不执行逐篇Claude流程，也不生成逐篇`read.md`，目的是在Codex只能三路并发时减少等待时间。
-
-如果不想使用第一种精读方式，推荐直接对Codex说：
-
-```text
-本次对话不要使用 Claude 精读，全部改用三个 Codex subagent 分批直接阅读。
-```
-
-## 完整工作流程
-
-1. `doctor` 只读报告Python/依赖就绪状态以及OpenReview和Claude访问模式，不写运行产物。
-2. `init-run` 在skill工作目录创建一个持久任务；追问可传入父任务、研究模式和新问题。
-3. Codex理解研究要求，确定日期、主题、渠道和会议年份，并写入`plan.json`。
-4. `metadata` 通过每个渠道唯一的正式路径全量抓取或复用元数据，生成逐来源回执和 `metadata.json`。
-5. Codex仅根据标题和摘要为所有论文评分；`shortlist` 验证评分覆盖率并默认选择前100篇。
-6. `fulltext` 只运行论文所属渠道声明的官方与同篇回退路线，同时验证通用正文/标题/作者信号和渠道专属来源、标识符、版本证据；只在所属渠道下缓存通过验证的产物。公开PDF不保证每篇都存在，剩余缺口必须报告。
-7. 默认执行 `prepare-reads` 和 `claude-reads`；后者使用最多16个只读外部 Claude 进程流水执行，每完成一篇就启动下一篇，后端把返回的中文 `read.md` 和哈希绑定回执写入固定运行路径。
-8. `validate-reads` 验证Claude产物，并允许对失败论文进行一次全新Claude并行修复。
-9. Claude不可用或被明确禁用时，改执行 `prepare-fast-read-batches`，生成恰好三份均衡清单，再由Codex启动恰好三个subagent直接批量阅读；此分支跳过逐篇产物流程。
-10. Codex为每篇全文可用论文生成证据卡，并根据全文重新进行两维评分。
-11. `finalize` 验证证据覆盖率和分数算术，重新排名所有深读论文，默认选择前20篇。
-12. Codex撰写跨论文综合报告；`complete` 验证最终产物并把任务标记为完成。
-
-元数据、初筛、全文、阅读和推荐都可以作为有意的结束阶段；后端只校验当前所选终点的必要条件，同时阻止过期或错配证据被复用。
-
-## 工作目录
-
-skill运行时将仓库视为只读，并把运行环境、配置、缓存、中间状态和任务产物统一保存在一个系统原生工作目录下：
-
-- Windows：`%LOCALAPPDATA%\TASTE\recommend-papers`
-- macOS：`~/Library/Application Support/TASTE/recommend-papers`
-- 其他系统：`${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers`
-
-```text
-<工作目录>/
-├── taste/（或taste1、taste2等）
-├── config/read.env
-├── cache/
-│   ├── metadata/<渠道>/...
-│   └── fulltext/<渠道>/<论文标识哈希>/...
-├── runs/<UTC-run-id>/
-├── state/
-│   ├── arxiv-staging/
-│   ├── biorxiv-staging/
-│   ├── venue-staging/
-│   └── http/
-└── installation.json
-```
-
-缓存策略支持 `reuse`（优先使用有效缓存）、`refresh`（重新抓取）和 `only`（完全不访问网络）。元数据和全文缓存会在复用前验证；身份已绑定的残缺记录可续抓且只补缺失内容，完整缓存则直接复用，不再执行补全步骤。
-
-## 开源协议
-
-本项目采用 [MIT License](LICENSE)。

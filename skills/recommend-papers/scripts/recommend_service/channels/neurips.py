@@ -1,6 +1,8 @@
 from __future__ import annotations
 import html
+import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
@@ -14,20 +16,59 @@ from .shared import explicit_pdf, values_blob
 from ..http import get, receipt
 
 ID = "neurips"
-SOURCE = "NeurIPS Proceedings"
-FULLTEXT_IDENTIFIERS = ("doi",)
-FULLTEXT_HOSTS = ("proceedings.neurips.cc", "papers.nips.cc")
-FULLTEXT_OFFICIAL_KINDS = ("neurips_official_pdf",)
+SOURCE = "NeurIPS Proceedings / Official Virtual Catalog"
+FULLTEXT_IDENTIFIERS = ("doi", "openreview_id")
+FULLTEXT_HOSTS = ("proceedings.neurips.cc", "papers.nips.cc", "openreview.net")
+FULLTEXT_OFFICIAL_KINDS = ("neurips_official_pdf", "neurips_openreview_pdf")
 REQUIRED_METADATA_FIELDS = (*PRESENTATION_METADATA_FIELDS,)
 FULLTEXT_FALLBACK_ROUTES = (
     "metadata_pdf", "openalex_doi", "unpaywall_doi",
-    "semantic_scholar_title", "hal_title", "arxiv_title",
+    "semantic_scholar_title", "hal_title", "arxiv_title", "openreview_authenticated",
 )
-FULLTEXT_IDENTITY_VALIDATOR = identity_validator(
+_BASE_FULLTEXT_VALIDATOR = identity_validator(
     ID, identifiers=FULLTEXT_IDENTIFIERS, official_hosts=FULLTEXT_HOSTS,
     official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fallback_routes=FULLTEXT_FALLBACK_ROUTES,
 )
+
+
+def FULLTEXT_IDENTITY_VALIDATOR(paper, text, attempt, baseline_ok):
+    if clean(attempt.get("kind")) == "neurips_openreview_pdf":
+        expected = clean((paper.get("identifiers") or {}).get("openreview_id"))
+        parsed = urlparse(clean(attempt.get("url") or attempt.get("requested_url")))
+        if not expected or parsed.hostname != "openreview.net" or parsed.path != "/pdf" or (parse_qs(parsed.query).get("id") or [""])[0] != expected:
+            return False, {"channel": ID, "reason": "openreview_pdf_identity_mismatch"}
+    accepted,audit=_BASE_FULLTEXT_VALIDATOR(paper,text,attempt,baseline_ok)
+    if accepted or attempt.get("kind")!="neurips_official_pdf" or not audit.get("official_route"):
+        return accepted,audit
+    # The proceedings metadata and its canonical PDF can retain different titles.
+    # Only the same publisher file ID/year, with corroborating authors and front
+    # abstract, can use this route; unrelated URLs and fallback PDFs cannot.
+    from ..fulltext import _best_full_text_title,_front_abstract_agreement,_author_family_tokens
+    landing=urlparse(clean(paper.get("url")));pdf=urlparse(clean(attempt.get("url") or attempt.get("requested_url")))
+    year=re.escape(str(paper.get("year")))
+    article=re.fullmatch(r"/paper_files/paper/"+year+r"/hash/([a-f0-9]{32})-Abstract(?:-[^/]+)?[.]html",landing.path)
+    document=re.fullmatch(r"/paper_files/paper/"+year+r"/file/([a-f0-9]{32})-Paper(?:-[^/]+)?[.]pdf",pdf.path)
+    detail=(paper.get("metadata") or {}).get("detail_receipt") or {}
+    bound=bool(article and document and article.group(1)==document.group(1)
+               and landing.hostname in {"proceedings.neurips.cc","papers.nips.cc"} and landing.scheme=="https"
+               and detail.get("url")==paper.get("url") and detail.get("status_code")==200
+               and clean(attempt.get("requested_url") or attempt.get("url"))==clean(paper.get("pdf_url")))
+    title,similarity,overlap=_best_full_text_title(paper,text)
+    author_count=len(_author_family_tokens(paper.get("authors")))
+    words,coverage,agreement=_front_abstract_agreement(paper,text)
+    verified=bool(bound and similarity>=0.65 and author_count>=3 and overlap/author_count>=0.8
+                  and words>=40 and coverage>=0.9 and agreement>=0.85)
+    audit.update(accepted=verified,title_variant={"verified":verified,"canonical_proceedings_file_match":bound,
+                 "pdf_title":title,"title_similarity":similarity,"author_family_overlap":overlap,
+                 "abstract_token_coverage":coverage,"abstract_token_agreement":agreement})
+    return verified,audit
+
+
+def _same_virtual_poster(url,year,event_id):
+    parsed=urlparse(url)
+    return bool(parsed.scheme=="https" and parsed.hostname=="neurips.cc"
+                and re.fullmatch(rf"/virtual/{int(year)}/(?:loc/[^/]+/)?poster/{re.escape(str(event_id))}/?",parsed.path))
 
 
 def _title_key(value: Any) -> str:
@@ -107,12 +148,15 @@ def _official_poster_events(year: int) -> tuple[list[dict[str, Any]], dict[str, 
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list) or not results:
         raise IncompleteCatalogError(f"NeurIPS {year} official presentation JSON has no results")
+    catalog_exhausted = payload.get("count") == len(results) and payload.get("next") is None
+    if "count" in payload and not catalog_exhausted:
+        raise IncompleteCatalogError(f"NeurIPS {year} presentation JSON is paginated or its count does not match")
     events = [
         event for event in results
         if isinstance(event, dict)
         and (
             re.fullmatch(
-                rf"/virtual/{year}/poster/\d+/?",
+                rf"/virtual/{year}/(?:loc/[^/]+/)?poster/\d+/?",
                 urlparse(clean(event.get("virtualsite_url"))).path,
                 re.I,
             )
@@ -124,12 +168,49 @@ def _official_poster_events(year: int) -> tuple[list[dict[str, Any]], dict[str, 
             )
         )
     ]
+    # This is a schedule, not a unique paper table. Repeated presentation
+    # events must agree on paper identity; a journal-to-conference appearance
+    # is not a newly accepted NeurIPS proceedings paper.
+    journal_events = [event for event in events if clean(event.get("sourceurl")).startswith("journal-track/")]
+    events = [event for event in events if not clean(event.get("sourceurl")).startswith("journal-track/")]
+    groups = {}
+    for event in events:
+        groups.setdefault(clean(event.get("id")), []).append(event)
+    unique = []
+    author_resolutions = []
+    for event_id, copies in groups.items():
+        first = copies[0]
+        for other in copies[1:]:
+            if any(clean(first.get(key)) != clean(other.get(key)) for key in ("name", "sourceurl", "paper_url", "decision")) or _presentation_type(first) != _presentation_type(other):
+                raise IncompleteCatalogError(f"NeurIPS duplicate event identity conflicts: {event_id}")
+        if len({_author_key(_event_authors(event)) for event in copies}) > 1:
+            detail = response(urljoin("https://neurips.cc", first["virtualsite_url"]), timeout=45)
+            if not _same_virtual_poster(detail.url,year,event_id):
+                raise IncompleteCatalogError(f"NeurIPS duplicate detail redirected: {event_id}")
+            soup = BeautifulSoup(detail.text, "html.parser")
+            authors = None
+            for script in soup.select('script[type="application/ld+json"]'):
+                try:
+                    data = json.loads(script.string or script.get_text())
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and _title_key(data.get("name")) == _title_key(first.get("name")):
+                    authors = [clean(a.get("name")) for a in data.get("author", []) if isinstance(a, dict)]
+            matches = [event for event in copies if authors and _author_key(_event_authors(event)) == _author_key(authors)]
+            if not matches:
+                raise IncompleteCatalogError(f"NeurIPS duplicate authors remain unresolved: {event_id}")
+            first = matches[0]
+            author_resolutions.append({"id": event_id, "source": detail.url, "basis": "official_detail_jsonld_title_and_authors"})
+        unique.append(first)
+    duplicate_count = len(events) - len(unique)
+    events = unique
     event_ids = [clean(event.get("id")) for event in events]
     invalid = [
         clean(event.get("name")) or clean(event.get("id"))
         for event in events
         if not clean(event.get("id"))
-        or not looks_like_title(event.get("name"))
+        or not clean(event.get("name"))
+        or bool(re.fullmatch(r"\S+@\S+\.\S+", clean(event.get("name"))))
         or not _event_authors(event)
         or not _presentation_type(event)
     ]
@@ -141,7 +222,66 @@ def _official_poster_events(year: int) -> tuple[list[dict[str, Any]], dict[str, 
         )
     event_receipt = receipt(event_response)
     event_receipt["poster_event_count"] = len(events)
+    event_receipt.update({"catalog_exhausted": catalog_exhausted, "source_event_count": len(results),
+                         "excluded_nonposter_event_count": len(results) - len(events) - duplicate_count - len(journal_events),
+                         "duplicate_presentation_count": duplicate_count, "duplicate_author_resolutions": author_resolutions,
+                         "excluded_journal_presentation_count": len(journal_events),
+                         "excluded_journal_paper_count": len({str(event.get('id')) for event in journal_events}),
+                         "excluded_journal_source_groups": sorted({event['sourceurl'] for event in journal_events})})
     return events, event_receipt
+
+
+def _openreview_note_id(url: Any) -> str:
+    parsed = urlparse(clean(url))
+    if parsed.hostname != "openreview.net" or parsed.path not in {"/forum", "/pdf"}:
+        return ""
+    value = (parse_qs(parsed.query).get("id") or [""])[0]
+    return value if re.fullmatch(r"[A-Za-z0-9_-]+", value) else ""
+
+
+def _virtual_detail(row):
+    r = response(row["url"], timeout=45)
+    year, event_id = row["year"], row["metadata"]["neurips_event_id"]
+    if not _same_virtual_poster(r.url,year,event_id):
+        raise IncompleteCatalogError("NeurIPS virtual detail redirected to a different event/year")
+    soup = BeautifulSoup(r.text, "html.parser")
+    text = soup.get_text("\n", strip=True)
+    if _title_key(row["title"]) not in _title_key(text):
+        raise IncompleteCatalogError("NeurIPS virtual detail title does not match the catalog")
+    row["abstract"] = _extract_between_markers(text, "\nAbstract\n", ["\nShow more", "\nChat is not available", "\nSuccessful Page Load"])
+    note_ids = {_openreview_note_id(a.get("href")) for a in soup.select('a[href]')} - {""}
+    expected = clean(row["identifiers"].get("openreview_id"))
+    if expected and note_ids and expected not in note_ids:
+        raise IncompleteCatalogError("NeurIPS virtual detail OpenReview identity conflicts with the catalog")
+    if not expected and len(note_ids) == 1:
+        expected = next(iter(note_ids))
+        row["identifiers"]["openreview_id"] = expected
+    if expected:
+        row["pdf_url"] = f"https://openreview.net/pdf?id={expected}"
+    row["metadata"]["detail_receipt"] = receipt(r)
+
+
+def _virtual_metadata(spec):
+    year = int(spec["years"][0])
+    events, catalog_receipt = _official_poster_events(year)
+    if not catalog_receipt["catalog_exhausted"]:
+        raise IncompleteCatalogError("NeurIPS pre-proceedings catalog lacks a complete count/next proof")
+    rows = []
+    for event in events:
+        source_url = clean(event.get("sourceurl"))
+        group = (parse_qs(urlparse(source_url).query).get("id") or [""])[0]
+        if not re.fullmatch(rf"NeurIPS\.cc/{year}/[^/]+", group):
+            raise IncompleteCatalogError(f"NeurIPS {year} poster has no unambiguous official research track: {event['id']}")
+        note_id = _openreview_note_id(event.get("paper_url"))
+        event_id = clean(event["id"])
+        row = {"title": clean(event["name"]), "authors": _event_authors(event), "abstract": clean(event.get("abstract")), "year": year, "published": "", "venue": "NeurIPS", "url": urljoin("https://neurips.cc", event["virtualsite_url"]), "pdf_url": f"https://openreview.net/pdf?id={note_id}" if note_id else "", "categories": [], "identifiers": {"openreview_id": note_id}, "metadata": {"neurips_event_id": event_id, "neurips_event_source_url": source_url, "publication_status": "accepted", "metadata_source": "official_virtual_catalog"}}
+        set_track(row, _event_track(event), source="neurips_official_event_source_group")
+        set_presentation_type(row, _presentation_type(event), source=_presentation_source(event))
+        rows.append(row)
+    checkpointed_details(spec, rows, adapter="neurips_official_virtual", enrich=_virtual_detail, workers=worker_count(spec, 8))
+    rows, proof = finish(spec, rows, adapter="neurips_official_virtual", requests=[catalog_receipt], proof="official_virtual_poster_catalog_count_reconciled_and_all_details_enriched", discovered_count=len(events))
+    proof.update({"corpus_kind": "accepted_virtual_catalog", "coverage_scope": "snapshot", "snapshot_as_of": datetime.now(timezone.utc).isoformat(), "proceedings_published": False})
+    return rows, proof
 
 
 def _event_indexes(events: list[dict[str, Any]]) -> tuple[dict[Any, list[dict[str, Any]]], ...]:
@@ -210,6 +350,33 @@ def _detail(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+
+def _proceedings_soup(first, year):
+    """Follow the same-year volume links; a landing page can show only one book."""
+    pages=[first];seen={first.url.rstrip("/")};parts=[];proofs=[]
+    for page in pages:
+        soup=BeautifulSoup(page.text,"html.parser")
+        paper_links=set()
+        for anchor in soup.find_all("a",href=True):
+            absolute=urljoin(page.url,anchor["href"])
+            parsed=urlparse(absolute)
+            if "-Abstract-" in parsed.path and parsed.path.endswith(".html"):
+                paper_links.add(absolute);anchor["data-index-source"]=page.url
+            anchor["href"]=absolute
+            if parsed.hostname not in {"proceedings.neurips.cc","papers.nips.cc","papers.neurips.cc"}:continue
+            if not re.fullmatch(rf"/(?:paper_files/paper|papers|paper)/{year}/vol[^/]+/?",parsed.path):continue
+            key=absolute.rstrip("/")
+            if key in seen:continue
+            if len(seen)>=12:raise IncompleteCatalogError("Too many NeurIPS proceedings volumes to certify exhaustion")
+            seen.add(key);extra=get(absolute,timeout=90);extra.raise_for_status();pages.append(extra)
+        declared=re.search(r"\b([0-9,]+)\s+papers\b",soup.get_text(" ",strip=True),re.I)
+        count=int(declared.group(1).replace(",","")) if declared else None
+        if count is not None and len(paper_links)!=count:
+            raise IncompleteCatalogError(f"NeurIPS {year} book count mismatch: declared={count}, links={len(paper_links)}")
+        proofs.append({**receipt(page),"declared_count":count,"observed_paper_links":len(paper_links)})
+        parts.append(str(soup))
+    return BeautifulSoup("\n".join(parts),"html.parser"),proofs
+
 def fetch_metadata(spec):
     year = int(spec["years"][0])
     list_response = None
@@ -229,10 +396,15 @@ def fetch_metadata(spec):
         except Exception:
             continue
     if list_response is None:
-        if not_found == 2:
-            raise AuthoritativeEmptyCatalog(f"NeurIPS has no published proceedings catalog for {year}")
-        raise RuntimeError(f"NeurIPS official proceedings index unavailable for {year}")
-    soup = BeautifulSoup(list_response.text, "html.parser")
+        try:
+            rows, proof = _virtual_metadata(spec)
+            proof["proceedings_published"] = False if not_found == 2 else None
+            return rows, proof
+        except Exception as exc:
+            if not_found == 2 and getattr(getattr(exc, "response", None), "status_code", None) == 404:
+                raise AuthoritativeEmptyCatalog(f"NeurIPS has no published proceedings or virtual catalog for {year}") from exc
+            raise
+    soup, proceedings_receipts = _proceedings_soup(list_response, year)
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     discovered: set[str] = set()
@@ -259,7 +431,7 @@ def fetch_metadata(spec):
             )
             if clean(value)
         ]
-        row = {"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": detail_url, "pdf_url": "", "venue": "NeurIPS", "categories": [], "identifiers": {}, "metadata": {"official_index": list_response.url}}
+        row = {"title": title, "abstract": "", "authors": authors, "published": "", "year": year, "url": detail_url, "pdf_url": "", "venue": "NeurIPS", "categories": [], "identifiers": {}, "metadata": {"official_index": anchor.get("data-index-source", list_response.url)}}
         if not set_track(row, _track_from_url(detail_url), source="neurips_proceedings_url_suffix"):
             raise IncompleteCatalogError(f"NeurIPS {year} paper URL has no official track suffix: {detail_url}")
         rows.append(row)
@@ -270,6 +442,12 @@ def fetch_metadata(spec):
     for row in rows:
         event, match_basis = _match_event(row, indexes)
         if event is None:
+            if year == 2025 and row.get("track") == "Creative AI Track":
+                # The official 2025 call explicitly states that these papers
+                # enter proceedings and are presented as posters.
+                set_presentation_type(row,"poster",source="https://neurips.cc/Conferences/2025/CallForCreativeAI")
+                row["metadata"]["presentation_identity_match"]="official_creative_ai_track_policy"
+                continue
             unmatched.append(row["title"])
             continue
         event_id = clean(event.get("id"))
@@ -310,7 +488,7 @@ def fetch_metadata(spec):
     )
     result, details = finish(
         spec, rows, adapter="neurips_official_papers",
-        requests=[receipt(list_response), event_receipt],
+        requests=[*proceedings_receipts, event_receipt],
         proof="official_neurips_proceedings_and_poster_event_catalogs_exhausted_and_all_details_enriched",
         discovered_count=len(discovered),
     )
@@ -319,6 +497,9 @@ def fetch_metadata(spec):
     return result, details
 def pdf_candidates(paper: dict[str, Any]):
     rows = explicit_pdf(paper, "neurips_official_pdf", SOURCE)
+    for row in rows:
+        if urlparse(row["url"]).hostname == "openreview.net":
+            row["kind"] = "neurips_openreview_pdf"
     for year, digest, track in re.findall(r"(?:papers\.nips\.cc|proceedings\.neurips\.cc)/paper_files/paper/(\d{4})/hash/([A-Za-z0-9]+)-Abstract-([^\"'<>\s/]+)\.html", values_blob(paper)):
         rows.append({"url": f"https://proceedings.neurips.cc/paper_files/paper/{year}/file/{digest}-Paper-{track}.pdf", "kind": "neurips_official_pdf", "official_source": SOURCE})
     return list({row["url"]: row for row in rows}.values())
@@ -334,5 +515,5 @@ CHANNEL = conference_channel(
     official_fulltext_hosts=FULLTEXT_HOSTS,
     fulltext_schema=4,
     owner_hosts=("proceedings.neurips.cc", "papers.nips.cc", "neurips.cc"),
-    venue_tokens=("nips",), accepted_adapters=("neurips_official_papers",),
+    venue_tokens=("nips",), accepted_adapters=("neurips_official_papers", "neurips_official_virtual"),
 )

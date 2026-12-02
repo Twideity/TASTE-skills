@@ -1,4 +1,4 @@
 interface:
   display_name: "Recommend Papers"
-  short_description: "Flexible multi-turn scholarly research"
-  default_prompt: "Use $recommend-papers as a flexible multi-turn research tool: reuse prior evidence when sufficient, search or read only what this question needs, and apply my per-turn settings before defaults."
+  short_description: "Discover relevant papers and check their evidence"
+  default_prompt: "Use $recommend-papers to gather a broad candidate pool for my question, check uncertain matches in the originals, and then recommend the most valuable studies with any coverage gaps explained."

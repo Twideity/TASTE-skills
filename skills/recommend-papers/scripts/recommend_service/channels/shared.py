@@ -6,18 +6,14 @@ import time
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
-import fitz
+import pymupdf as fitz
 from bs4 import BeautifulSoup
 
-from .runtime import abstract_is_real
+from .runtime import abstract_is_real, clean
 from ..http import get, receipt
 
 fitz.TOOLS.mupdf_display_errors(False)
 fitz.TOOLS.mupdf_display_warnings(False)
-
-
-def clean(value: Any) -> str:
-    return " ".join(str(value or "").split())
 
 
 def values_blob(paper: dict[str, Any]) -> str:
@@ -170,10 +166,6 @@ def google_docs_viewer_pdf(
                 **({"viewer_retry_history": transient_history} if transient_history else {}),
             }
     raise AssertionError("unreachable viewer retry state")
-
-
-def match_urls(pattern: str, blob: str, build) -> list[str]:
-    return [build(*match.groups()) for match in re.finditer(pattern, blob, re.I)]
 
 
 def official_pdf_abstract(row: dict[str, Any], *, source: str) -> None:

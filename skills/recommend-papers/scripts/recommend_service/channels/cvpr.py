@@ -41,6 +41,8 @@ def _detail(row):
             metadata["abstract_source"]="arxiv_exact_title"
     if r.status_code==404 and pdf_not_found and not abstract_is_real(row.get("abstract")):
         metadata["official_not_found"]=True
+        metadata["access_status"]="not_obtained"
+        metadata["abstract_status"]="missing_after_public_source_attempts"
 
 def _official_paper_url(url,year):
     path=urlparse(url).path
@@ -50,33 +52,45 @@ def _official_paper_url(url,year):
         re.I,
     ))
 
+def cvf_index_record(node, list_url):
+    """Read one paper and its author/PDF links from the CVF table of contents."""
+    title = clean(node.get_text(" ", strip=True))
+    url = urljoin(list_url, node["href"])
+    if not title:
+        raise IncompleteCatalogError(f"CVF official paper entry has an empty title: {url}")
+    authors, pdf = [], ""
+    for sibling in node.find_parent("dt").next_siblings:
+        if sibling.name == "dt":
+            break
+        if sibling.name != "dd":
+            continue
+        if not authors:
+            authors = [clean(a.get_text(" ", strip=True)) for a in sibling.select("form.authsearch a, a[onclick*='authsearch']")
+                       if clean(a.get_text(" ", strip=True))]
+        link = sibling.find("a", href=re.compile(r"\.pdf(?:$|[?#])", re.I))
+        if link:
+            pdf = urljoin(list_url, link["href"])
+            break
+    return {"title": title, "abstract": "", "authors": authors, "url": url, "pdf_url": pdf}
+
 def fetch_metadata(spec):
     year=int(spec["years"][0]); list_url=f"https://openaccess.thecvf.com/CVPR{year}?day=all"
     r=catalog_response(list_url,label="CVPR",year=year,not_found_is_authoritative=True); s=BeautifulSoup(r.text,"html.parser"); rows=[]; seen=set()
     candidate_urls={url for node in s.select("dt.ptitle a[href], dt a[href]") if _official_paper_url((url:=urljoin(list_url,str(node.get("href") or ""))),year)}
     for node in s.select("dt.ptitle a[href], dt a[href]"):
-        title=clean(node.get_text(" ",strip=True)); url=urljoin(list_url,str(node.get("href") or ""))
+        url=urljoin(list_url,str(node.get("href") or ""))
         if not _official_paper_url(url,year): continue
         if url in seen: continue
         seen.add(url)
-        if not title:
-            raise IncompleteCatalogError(f"CVPR {year} official paper entry has an empty title: {url}")
-        parent=node.find_parent("dt"); authors=[]; pdf=""
-        for sibling in parent.find_next_siblings(["dd","dt"]) if parent else []:
-            if sibling.name=="dt": break
-            if not authors: authors=[clean(a.get_text(" ",strip=True)) for a in sibling.select("form.authsearch a, a[onclick*='authsearch']") if clean(a.get_text(" ",strip=True))]
-            link=sibling.find("a",href=re.compile(r"\.pdf(?:$|[?#])",re.I))
-            if link: pdf=urljoin(list_url,str(link.get("href"))); break
-        row={"title":title,"abstract":"","authors":authors,"published":"","year":year,"url":url,"pdf_url":pdf,"venue":"CVPR","categories":["Main Conference"],"identifiers":{},"metadata":{"official_index":list_url,"cvf_collection":f"CVPR{year}"}}
+        row={**cvf_index_record(node,list_url),"published":"","year":year,"venue":"CVPR","categories":["Main Conference"],"identifiers":{},"metadata":{"official_index":list_url,"cvf_collection":f"CVPR{year}"}}
         set_track(row,"Main Conference",source="cvf_collection_namespace")
         rows.append(row)
     checkpointed_details(spec,rows,adapter="cvf_openaccess",enrich=_detail,workers=worker_count(spec,8))
-    exclusions=[row for row in rows if row.get("metadata",{}).get("official_not_found") is True]
-    if exclusions: rows=[row for row in rows if row not in exclusions]
-    result,details=finish(spec,rows,adapter="cvf_openaccess",requests=[receipt(r)],proof="official_cvf_index_exhausted_and_all_published_details_enriched",discovered_count=len(rows))
-    if exclusions:
-        details["official_nonpublished_exclusions"]=[{"title":clean(row.get("title")),"reason":"official_detail_and_pdf_not_found"} for row in exclusions]
-        details["official_index_candidate_count"]=len(candidate_urls)
+    gaps=[row for row in rows if row.get("metadata",{}).get("official_not_found") is True]
+    result,details=finish(spec,rows,adapter="cvf_openaccess",requests=[receipt(r)],proof="official_cvf_index_exhausted_with_explicit_metadata_gaps",discovered_count=len(candidate_urls))
+    details["official_access_gaps"]=[{"title":clean(row.get("title")),"url":row["url"],"reason":"official_detail_and_pdf_not_found"} for row in gaps]
+    details["official_index_candidate_count"]=len(candidate_urls)
+    details["coverage_scope"]="CVPR main-conference papers in the official CVF index; workshops excluded"
     return result,details
 
 def pdf_candidates(paper: dict[str,Any]):
@@ -86,7 +100,7 @@ def pdf_candidates(paper: dict[str,Any]):
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
-    metadata_schema=4,metadata_workers=8,pdf_workers=6,
+    metadata_schema=5,metadata_workers=8,pdf_workers=6,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,

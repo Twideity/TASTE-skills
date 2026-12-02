@@ -3,7 +3,7 @@
   "metadata_cache_max_age_days": 7,
   "workflow_profiles": {
     "comprehensive": {
-      "stop_after": "recommendation",
+      "stop_after": "reading",
       "shortlist_target": 100,
       "final_target": 20
     },
@@ -12,15 +12,11 @@
     }
   },
   "reading": {
-    "preference": "auto",
+    "preference": "codex",
     "external_claude_workers": 16,
-    "external_claude_timeout_seconds": 360
-  },
-  "default_scope": {
-    "baseline_venues": ["neurips", "iclr", "icml"],
-    "arxiv_trailing_calendar_months": 6,
-    "adaptive_channel_minimum": 1,
-    "adaptive_channel_maximum": 3
+    "external_claude_timeout_seconds": 900,
+    "external_claude_api_timeout_seconds": 300,
+    "external_claude_api_retries": 3
   },
   "default_arxiv_categories": [
     "cs.AI",

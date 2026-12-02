@@ -5,17 +5,13 @@ import json
 import shutil
 import re
 import xml.etree.ElementTree as ET
-import calendar
+import copy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .defaults import (
-    DEFAULT_ADAPTIVE_CHANNEL_MAXIMUM,
-    DEFAULT_ADAPTIVE_CHANNEL_MINIMUM,
     DEFAULT_ARXIV_CATEGORIES,
-    DEFAULT_ARXIV_TRAILING_CALENDAR_MONTHS,
-    DEFAULT_BASELINE_VENUES,
     DEFAULT_READING_PREFERENCE,
     COMPREHENSIVE_PROFILE,
     METADATA_ONLY_PROFILE,
@@ -62,10 +58,40 @@ def _biorxiv_authors(value: Any) -> list[str]:
     return [clean(item) for item in re.split(r"\s*;\s*", clean(value)) if clean(item)]
 
 
+def _preprint_record(paper):
+    ids = paper.get("identifiers") or {}
+    source = clean(paper.get("channel") or paper.get("source_type")).lower()
+    return (source in {"arxiv", "biorxiv"} or clean(ids.get("europepmc_id")).upper().startswith("PPR/")
+            or (paper.get("metadata") or {}).get("is_preprint") is True)
+
+
+def _publication_locator(paper):
+    ids = paper.get("identifiers") or {}
+    if ids.get("europepmc_id"):
+        return "publication:europepmc:" + clean(ids["europepmc_id"]).lower()
+    if paper.get("source_type") == "venue" and clean(paper.get("url")):
+        return "url:" + clean(paper["url"])
+    return ""
+
+
 def paper_identity(paper: dict[str, Any]) -> str:
     identifiers = paper.get("identifiers") if isinstance(paper.get("identifiers"), dict) else {}
-    for key in ("doi", "arxiv_id", "openreview_id", "pmcid"):
-        value = clean(identifiers.get(key) or paper.get(key)).lower()
+    # A pooled publication with an identifier shared by its preprint can be
+    # selected by its own source locator. Existing frozen keys still resolve.
+    if paper.get("identity") and paper["identity"] == _publication_locator(paper):
+        return paper["identity"]
+    if paper.get("channel") == "openreview_submissions" and identifiers.get("openreview_id"):
+        # Keep submission snapshots separate from publication records, and
+        # preserve OpenReview's case-sensitive IDs.
+        return f"openreview_submission:{identifiers['openreview_id']}"
+    if clean(paper.get("channel") or paper.get("source_type") or paper.get("venue")).lower() == "arxiv" and clean(identifiers.get("arxiv_id")):
+        # arXiv's DOI can name a later journal article; keep its preprint record
+        # distinct so different versions' evidence is never silently merged.
+        return f"arxiv_id:{clean(identifiers['arxiv_id']).lower()}"
+    for key in ("doi", "arxiv_id", "openreview_id", "pmcid", "pmid", "europepmc_id"):
+        value = clean(identifiers.get(key) or paper.get(key))
+        if key != "openreview_id":
+            value = value.lower()
         if value:
             return f"{key}:{value}"
     title = re.sub(r"[^a-z0-9]+", "", clean(paper.get("title")).lower())
@@ -83,17 +109,23 @@ def normalize(paper: dict[str, Any], source_type: str) -> dict[str, Any]:
     if isinstance(authors, str):
         authors = re.split(r"\s*(?:,|;|\band\b)\s*", authors)
     row["authors"] = [clean(item) for item in authors or [] if clean(item)] if isinstance(authors, list) else []
-    row["published"] = date_text(row.get("published"))
+    raw_published = clean(row.get("published"))
+    row["published"] = date_text(raw_published)
+    if raw_published:
+        precision = "day" if row["published"] else "month" if re.fullmatch(r"\d{4}-\d{2}", raw_published) else "year" if re.fullmatch(r"\d{4}", raw_published) else "unspecified"
+        row.setdefault("published_precision", precision)
+        row.setdefault("published_date_type", "source_reported")
+        row["metadata"] = copy.deepcopy(row.get("metadata") or {})
+        row["metadata"].setdefault("publication_dates", [{"kind": row["published_date_type"], "value": raw_published, "precision": precision, "source": row.get("url") or source_type}])
+        if not row["published"]:
+            row["metadata"]["published_raw"] = raw_published
     if not row.get("year") and row["published"]:
         row["year"] = int(row["published"][:4])
+    elif not row.get("year") and re.fullmatch(r"\d{4}(?:-\d{2})?", raw_published):
+        row["year"] = int(raw_published[:4])
     row["source_type"] = source_type
     row["identity"] = paper_identity(row)
     return row
-
-
-def _arxiv_query(spec: dict[str, Any]) -> str:
-    categories = [clean(item) for item in spec.get("categories") or DEFAULT_ARXIV_AI_CATEGORIES if clean(item)]
-    return "(" + " OR ".join(f"cat:{item}" for item in categories) + ")"
 
 
 def _days(start_date: str, end_date: str) -> list[str]:
@@ -215,7 +247,7 @@ def _preprint_shard_valid(
     )[0]
 
 
-def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str, *, reuse_staging: bool = True, stage_max_age_days: float = 1.0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from .channels.arxiv import parse_atom_entries
 
     search_query = f"cat:{category} AND submittedDate:[{start_date.replace('-', '')}0000 TO {end_date.replace('-', '')}2359]"
@@ -227,7 +259,7 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
     while total is None or offset < total:
         stage_path = _arxiv_page_stage_path(category, start_date, end_date, offset)
         staged = read_json(stage_path, {})
-        if isinstance(staged, dict) and staged.get("schema_version") == 1 and staged.get("query") == search_query and staged.get("offset") == offset and isinstance(staged.get("papers"), list):
+        if reuse_staging and isinstance(staged, dict) and staged.get("schema_version") == 2 and _cache_fresh(staged, stage_max_age_days) and staged.get("query") == search_query and staged.get("offset") == offset and isinstance(staged.get("papers"), list):
             page_rows = [
                 normalize(row, "arxiv")
                 for row in staged["papers"]
@@ -257,7 +289,9 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
         response.raise_for_status()
         root = ET.fromstring(response.text)
         total_text = root.findtext(f"{{{OPENSEARCH_NS}}}totalResults")
-        page_total = int(total_text or 0)
+        if total_text is None or not total_text.isdigit():
+            raise RuntimeError("arXiv response lacks a valid totalResults")
+        page_total = int(total_text)
         if page_total >= 10000:
             raise _ArxivRangeTooLarge(page_total)
         if total is not None and total != page_total:
@@ -265,7 +299,7 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
         total = page_total
         page_rows = [normalize(row, "arxiv") for row in parse_atom_entries(root)]
         _assert_complete_preprint_rows(page_rows, source="arxiv", expected_category=category)
-        write_json(stage_path, {"schema_version": 1, "query": search_query, "category": category, "start_date": start_date, "end_date": end_date, "offset": offset, "server_total": total, "papers": page_rows, "fetched_at": now_iso()})
+        write_json(stage_path, {"schema_version": 2, "query": search_query, "category": category, "start_date": start_date, "end_date": end_date, "offset": offset, "server_total": total, "papers": page_rows, "fetched_at": now_iso()})
         rows.extend(page_rows)
         offset += len(page_rows)
         if not page_rows:
@@ -288,11 +322,11 @@ def _fetch_arxiv_category_range(category: str, start_date: str, end_date: str) -
 
 
 def _fetch_arxiv_safe_ranges(
-    category: str, days: list[str]
+    category: str, days: list[str], *, reuse_staging: bool = True, stage_max_age_days: float = 1.0
 ) -> list[tuple[list[dict[str, Any]], dict[str, Any]]]:
     start_date, end_date = min(days), max(days)
     try:
-        return [_fetch_arxiv_category_range(category, start_date, end_date)]
+        return [_fetch_arxiv_category_range(category, start_date, end_date, reuse_staging=reuse_staging, stage_max_age_days=stage_max_age_days)]
     except _ArxivRangeTooLarge as exc:
         stage_dir = _arxiv_page_stage_path(category, start_date, end_date, 0).parent
         if stage_dir.is_dir():
@@ -304,8 +338,8 @@ def _fetch_arxiv_safe_ranges(
             ) from exc
         midpoint = len(days) // 2
         return (
-            _fetch_arxiv_safe_ranges(category, days[:midpoint])
-            + _fetch_arxiv_safe_ranges(category, days[midpoint:])
+            _fetch_arxiv_safe_ranges(category, days[:midpoint], reuse_staging=reuse_staging, stage_max_age_days=stage_max_age_days)
+            + _fetch_arxiv_safe_ranges(category, days[midpoint:], reuse_staging=reuse_staging, stage_max_age_days=stage_max_age_days)
         )
 
 
@@ -315,7 +349,9 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
     if not start_date or not end_date:
         raise ValueError("arXiv requires concrete start_date and end_date")
     days = _days(start_date, end_date)
-    today = date.today().isoformat()
+    today = datetime.now(timezone.utc).date().isoformat()
+    if end_date > today:
+        raise ValueError("arXiv end_date cannot be in the future")
     categories = [clean(item) for item in spec.get("categories") or DEFAULT_ARXIV_AI_CATEGORIES if clean(item)]
     all_rows: list[dict[str, Any]] = []
     category_receipts = []
@@ -342,7 +378,7 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
             chunk_receipts = []
             for chunk_days in _arxiv_month_chunks(missing):
                 fetched: list[dict[str, Any]] = []
-                safe_ranges = _fetch_arxiv_safe_ranges(category, chunk_days)
+                safe_ranges = _fetch_arxiv_safe_ranges(category, chunk_days, reuse_staging=policy != "refresh", stage_max_age_days=min(max_age_days, 1.0))
                 for range_rows, _ in safe_ranges:
                     fetched.extend(range_rows)
                 partitioned = {day: [] for day in chunk_days}
@@ -399,7 +435,7 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
                 })
             category_provisional_days = [day for day in days if day >= today]
             category_receipts.append({
-                "status": "provisional" if category_provisional_days else "complete",
+                "status": "complete",
                 "category": category,
                 "cache_status": "refreshed",
                 "day_shards_written": len(missing),
@@ -407,9 +443,9 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
                 "server_total": sum(int(item.get("server_total") or 0) for item in chunk_receipts),
                 "fetched": sum(int(item.get("fetched") or 0) for item in chunk_receipts),
                 "requests": sum(len(item.get("requests") or []) for item in chunk_receipts),
-                "exhausted": not category_provisional_days,
+                "exhausted": True,
                 "truncated": False,
-                "exhaustion_proof": "all_month_chunks_reached_opensearch_total" if not category_provisional_days else "",
+                "exhaustion_proof": "all_month_chunks_reached_opensearch_total",
                 "snapshot_exhaustion_proof": "all_month_chunks_reached_opensearch_total",
                 "closed_day_shards": sum(day < today for day in days),
                 "provisional_days": category_provisional_days,
@@ -421,7 +457,9 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
     deduplicated = deduplicate(all_rows)
     provisional_days = [day for day in days if day >= today]
     return deduplicated, {
-        "status": "provisional" if provisional_days else "complete",
+        "status": "complete",
+        "coverage_scope": "snapshot" if provisional_days else "closed_days",
+        "snapshot_as_of": now_iso(),
         "cache_status": "hit" if all(item.get("cache_status") == "hit" for item in category_receipts) else "refreshed",
         "cache_layout": "metadata/arxiv/<category>/<YYYY-MM-DD>.json",
         "categories": categories,
@@ -431,9 +469,9 @@ def fetch_arxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: float
         "category_day_shards": len(categories) * len(days),
         "raw_count": len(all_rows),
         "count": len(deduplicated),
-        "exhausted": not provisional_days,
+        "exhausted": True,
         "truncated": False,
-        "exhaustion_proof": "all_closed_category_days_complete" if not provisional_days else "",
+        "exhaustion_proof": "all_closed_category_days_complete" if not provisional_days else "all_requested_category_day_snapshots_reached_opensearch_total",
         "snapshot_exhaustion_proof": "all_requested_category_day_snapshots_reached_opensearch_total",
         "closed_days_complete": all(int(item.get("closed_day_shards") or 0) == sum(day < today for day in days) for item in category_receipts),
         "provisional_days": provisional_days,
@@ -450,16 +488,32 @@ def _biorxiv_item(item: dict[str, Any]) -> dict[str, Any]:
         "abstract": clean(item.get("abstract")),
         "authors": _biorxiv_authors(item.get("authors")),
         "published": date_text(item.get("date")),
+        "published_date_type": "preprint_version_posted",
         "url": f"https://www.biorxiv.org/content/{doi}v{version}",
         "pdf_url": f"https://www.biorxiv.org/content/{doi}v{version}.full.pdf",
         "venue": "bioRxiv",
         "category": clean(item.get("category")),
         "version": version,
-        "identifiers": {"doi": doi, "biorxiv_version": version},
+        "identifiers": {
+            "doi": doi, "biorxiv_version": version,
+            "published_doi": clean(item.get("published")) if clean(item.get("published")).startswith("10.") else "",
+        },
+        "metadata": {"is_preprint": True, "publication_link": clean(item.get("published")), "jats_xml_url": clean(item.get("jatsxml"))},
     }, "biorxiv")
 
 
-def _fetch_biorxiv_range(start_date: str, end_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _fetch_biorxiv_range(start_date: str, end_date: str, *, reuse_staging: bool = True, stage_max_age_days: float = 1.0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    try:
+        return _fetch_biorxiv_range_once(start_date, end_date, reuse_staging=reuse_staging, stage_max_age_days=stage_max_age_days)
+    except RuntimeError as exc:
+        if "total changed during pagination" not in str(exc):
+            raise
+        rows, proof = _fetch_biorxiv_range_once(start_date, end_date, reuse_staging=False, stage_max_age_days=stage_max_age_days)
+        proof["snapshot_restart"] = {"attempts": 1, "reason": str(exc)}
+        return rows, proof
+
+
+def _fetch_biorxiv_range_once(start_date: str, end_date: str, *, reuse_staging: bool = True, stage_max_age_days: float = 1.0) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     receipts = []
     cursor = 0
@@ -468,7 +522,7 @@ def _fetch_biorxiv_range(start_date: str, end_date: str) -> tuple[list[dict[str,
     while True:
         stage_path = _biorxiv_page_stage_path(start_date, end_date, cursor)
         staged = read_json(stage_path, {})
-        if isinstance(staged, dict) and staged.get("schema_version") == 1 and staged.get("start_date") == start_date and staged.get("end_date") == end_date and staged.get("cursor") == cursor and isinstance(staged.get("collection"), list):
+        if reuse_staging and isinstance(staged, dict) and staged.get("schema_version") == 2 and _cache_fresh(staged, stage_max_age_days) and staged.get("start_date") == start_date and staged.get("end_date") == end_date and staged.get("cursor") == cursor and isinstance(staged.get("collection"), list):
             collection = staged["collection"]
             page_total = staged.get("server_total")
             page_receipt = staged.get("request_receipt") or {"status": "staged"}
@@ -479,18 +533,24 @@ def _fetch_biorxiv_range(start_date: str, end_date: str) -> tuple[list[dict[str,
             payload = response.json()
             collection = payload.get("collection") if isinstance(payload, dict) else []
             messages = payload.get("messages") if isinstance(payload, dict) else []
-            page_total = int((messages[0] if messages else {}).get("total") or 0) if isinstance(messages, list) else 0
+            message = messages[0] if isinstance(messages, list) and messages and isinstance(messages[0], dict) else {}
+            api_status = clean(message.get("status")).lower()
+            if api_status == "no posts found" and collection == [] and cursor == 0:
+                page_total = 0  # Official empty-range response has no total field.
+            elif api_status != "ok" or not str(message.get("total", "")).isdigit():
+                raise RuntimeError(f"bioRxiv application error or missing total: {clean(message.get('status'))}")
+            else:
+                page_total = int(message["total"])
             if not isinstance(collection, list):
                 raise RuntimeError(f"bioRxiv returned an invalid collection for {start_date}..{end_date} cursor={cursor}")
-            write_json(stage_path, {"schema_version": 1, "start_date": start_date, "end_date": end_date, "cursor": cursor, "server_total": page_total, "collection": collection, "request_receipt": page_receipt, "fetched_at": now_iso()})
+            write_json(stage_path, {"schema_version": 2, "start_date": start_date, "end_date": end_date, "cursor": cursor, "server_total": page_total, "collection": collection, "request_receipt": page_receipt, "fetched_at": now_iso()})
         receipts.append(page_receipt)
         if page_total is not None:
             page_total = int(page_total)
             if server_total is None:
                 server_total = page_total
             elif page_total != server_total:
-                # A changing total is safe only when it grows while the source is still open.
-                server_total = max(server_total, page_total)
+                raise RuntimeError(f"bioRxiv total changed during pagination: {server_total} -> {page_total}; reacquire the snapshot")
         if not isinstance(collection, list) or not collection:
             exhausted = True
             break
@@ -501,7 +561,7 @@ def _fetch_biorxiv_range(start_date: str, end_date: str) -> tuple[list[dict[str,
         if server_total is not None and cursor >= server_total:
             exhausted = True
             break
-    if server_total is not None and cursor < server_total:
+    if server_total is None or cursor != server_total or len(rows) != server_total:
         raise RuntimeError(f"bioRxiv exhaustive pagination failed for {start_date}..{end_date}: expected={server_total}, scanned={cursor}")
     _assert_complete_preprint_rows(rows, source="biorxiv")
     return rows, {
@@ -542,8 +602,10 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
     if not start_date or not end_date:
         raise ValueError("bioRxiv requires concrete start_date and end_date")
     days = _days(start_date, end_date)
-    today_date = date.today()
+    today_date = datetime.now(timezone.utc).date()
     today = today_date.isoformat()
+    if end_date > today:
+        raise ValueError("bioRxiv end_date cannot be in the future")
     recent_cutoff = (today_date - timedelta(days=BIORXIV_RECHECK_DAYS)).isoformat()
     cached_by_day: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
@@ -558,7 +620,7 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
             and payload.get("truncated") is False
             and bool(payload.get("exhaustion_proof"))
         )
-        recent_fresh = day < recent_cutoff or _cache_fresh(payload, min(max_age_days, BIORXIV_RECHECK_MAX_AGE_DAYS))
+        recent_fresh = _cache_fresh(payload, min(max_age_days, BIORXIV_RECHECK_MAX_AGE_DAYS) if day >= recent_cutoff else max_age_days)
         usable = day < today and proven and (policy == "only" or recent_fresh)
         if policy == "refresh" or not usable:
             missing.append(day)
@@ -570,7 +632,7 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
             raise FileNotFoundError(f"Missing usable bioRxiv day shards: {len(missing)}")
         for chunk_days in _arxiv_month_chunks(missing):
             chunk_start, chunk_end = min(chunk_days), max(chunk_days)
-            fetched, crawl_receipt = _fetch_biorxiv_range(chunk_start, chunk_end)
+            fetched, crawl_receipt = _fetch_biorxiv_range(chunk_start, chunk_end, reuse_staging=policy != "refresh", stage_max_age_days=min(max_age_days, 1.0))
             partitioned = {day: [] for day in chunk_days}
             for row in fetched:
                 published = date_text(row.get("published"))
@@ -610,7 +672,9 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
     server_total = sum(int(cached_by_day[day].get("server_total") or 0) for day in days)
     provisional_days = [day for day in days if day >= today]
     return selected, {
-        "status": "provisional" if provisional_days else "complete",
+        "status": "complete",
+        "coverage_scope": "snapshot" if provisional_days else "closed_days",
+        "snapshot_as_of": now_iso(),
         "cache_layout": "metadata/biorxiv/<YYYY-MM-DD>.json",
         "start_date": start_date,
         "end_date": end_date,
@@ -622,10 +686,10 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
         "count": len(selected),
         "server_total": server_total,
         "server_total_scanned": len(rows),
-        "exhausted": not provisional_days,
+        "exhausted": True,
         "truncated": False,
         "next_cursor": None,
-        "exhaustion_proof": "all_closed_days_complete" if not provisional_days else "",
+        "exhaustion_proof": "all_closed_days_complete" if not provisional_days else "all_requested_day_snapshots_reached_biorxiv_server_total",
         "snapshot_exhaustion_proof": "all_requested_day_snapshots_reached_biorxiv_server_total",
         "closed_days_complete": all(day >= today or cached_by_day[day].get("complete") is True for day in days),
         "provisional_days": provisional_days,
@@ -637,11 +701,11 @@ def fetch_biorxiv_cached(spec: dict[str, Any], *, policy: str, max_age_days: flo
     }
 
 
-SUPPORTED_SOURCE_TYPES = {"venue", "arxiv", "biorxiv"}
+SUPPORTED_SOURCE_TYPES = {"venue", "arxiv", "biorxiv", "europepmc", "openreview_submissions", "journal"}
 
 WORKFLOW_MODES = {"comprehensive", "focused", "incremental", "metadata_only"}
 STOP_AFTER_STAGES = {"metadata", "shortlist", "fulltext", "reading", "recommendation"}
-READING_PREFERENCES = {"auto", "external_claude", "codex_fast"}
+READING_PREFERENCES = {"auto", "codex", "external_claude", "codex_fast"}
 
 
 def _validated_workflow(plan: dict[str, Any], request_scope: dict[str, Any]) -> dict[str, Any]:
@@ -661,9 +725,7 @@ def _validated_workflow(plan: dict[str, Any], request_scope: dict[str, Any]) -> 
     reading = clean(raw.get("reading_preference") or DEFAULT_READING_PREFERENCE).lower()
     if reading not in READING_PREFERENCES:
         raise ValueError(f"workflow.reading_preference must be one of {sorted(READING_PREFERENCES)}")
-    if reading == "codex_fast" and raw.get("user_disabled_claude") is not True and raw.get("claude_unavailable") is not True:
-        raise ValueError("codex_fast requires user_disabled_claude=true or claude_unavailable=true")
-    if reading == "codex_fast" and raw.get("user_disabled_claude") is True:
+    if reading in {"codex", "codex_fast", "auto"} and raw.get("user_disabled_claude") is True:
         preference_scope = clean(raw.get("reading_preference_scope") or "conversation").lower()
         if preference_scope not in {"conversation", "current_turn"}:
             raise ValueError("workflow.reading_preference_scope must be conversation or current_turn")
@@ -674,8 +736,8 @@ def _validated_workflow(plan: dict[str, Any], request_scope: dict[str, Any]) -> 
         }
     rationale = clean(raw.get("rationale"))
     question = clean(raw.get("research_question") or plan.get("research_question"))
-    if mode != "comprehensive" and (not rationale or not question):
-        raise ValueError("non-comprehensive workflow requires research_question and workflow.rationale")
+    if not rationale or not question:
+        raise ValueError("workflow requires research_question and workflow.rationale")
     normalized = {**raw, "mode": mode, "research_question": question, "rationale": rationale, "stop_after": stop_after, "reading_preference": reading}
     for key in ("shortlist_target", "final_target"):
         if key in normalized:
@@ -721,33 +783,51 @@ def validate_plan(plan: Any) -> dict[str, Any]:
             raise ValueError(f"channel_decisions[{index}] includes an unsupported channel")
         target = included_channels if clean(decision.get("decision")).lower() == "include" else excluded_channels
         target.update(channel_ids)
-    if workflow["mode"] == "comprehensive":
-        for baseline in (*DEFAULT_BASELINE_VENUES, "arxiv"):
-            if canonical(baseline) not in included_channels | excluded_channels:
-                raise ValueError(f"Baseline channel not considered: {baseline}")
     selected_channels: set[str] = set()
     for index, source in enumerate(plan["sources"]):
         if not isinstance(source, dict) or clean(source.get("type")).lower() not in SUPPORTED_SOURCE_TYPES:
             raise ValueError(f"sources[{index}] has unsupported type")
         kind = clean(source.get("type")).lower()
         selected_channel = canonical(source.get("venue_id") or source.get("venue")) if kind == "venue" else kind
-        if selected_channel not in ALL_IDS or (kind == "venue" and selected_channel in {"arxiv", "biorxiv"}):
+        if selected_channel not in ALL_IDS or (kind == "venue" and selected_channel in {"arxiv", "biorxiv", "europepmc", "openreview_submissions", "journal"}):
             raise ValueError(f"sources[{index}] has an unregistered channel")
         selected_channels.add(selected_channel)
-        if kind in {"arxiv", "biorxiv"} and (not date_text(source.get("start_date")) or not date_text(source.get("end_date"))):
+        if kind in {"arxiv", "biorxiv", "europepmc", "journal"} and (not date_text(source.get("start_date")) or not date_text(source.get("end_date"))):
             raise ValueError(f"sources[{index}] {kind} requires concrete start_date and end_date")
-        if kind in {"arxiv", "biorxiv"} and any(key in source for key in ("limit", "max_results", "sample_limit")):
+        if kind in {"arxiv", "biorxiv", "europepmc", "journal"} and any(key in source for key in ("limit", "max_results", "sample_limit")):
             raise ValueError(f"sources[{index}] {kind} cannot use a result limit; every selected date shard must be complete")
+        if kind in {"arxiv", "biorxiv", "europepmc", "journal"}:
+            source["start_date"] = date_text(source["start_date"])
+            source["end_date"] = date_text(source["end_date"])
+            if source["start_date"] > source["end_date"] or source["end_date"] > datetime.now(timezone.utc).date().isoformat():
+                raise ValueError(f"sources[{index}] requires an ordered date range ending no later than today (UTC)")
+        if kind == "openreview_submissions":
+            from .channels.openreview_submissions import scope
+            scope(source)
+        if kind == "journal":
+            from .channels.journal import scope
+            scope(source)
+        if kind == "europepmc":
+            from .channels.europepmc import search_query
+            search_query(source)
+        if kind == "arxiv":
+            if source.get("date_field", "submitted") not in {"submitted", "updated"}:
+                raise ValueError("arXiv date_field must be submitted or updated")
+            if clean(source.get("query")) or source.get("date_field") == "updated":
+                from .channels.arxiv import query_scope
+                query_scope(source)
         if kind == "venue":
+            if workflow.get("allow_partial_sources") is True:
+                source["allow_metadata_gaps"] = True
             if len(source.get("years") or []) != 1:
                 raise ValueError(f"sources[{index}] venue requires exactly one resolved year")
             if source.get("complete_catalog") is not True:
                 raise ValueError(f"sources[{index}] venue must set complete_catalog=true")
-            if source.get("require_complete_abstracts") is False:
+            if source.get("require_complete_abstracts") is False and not source.get("allow_metadata_gaps"):
                 raise ValueError(
                     f"sources[{index}] venue cannot disable abstracts; every formal conference record must have a real abstract or structured proof that its official sources publish none"
                 )
-            source["require_complete_abstracts"] = True
+            source["require_complete_abstracts"] = not bool(source.get("allow_metadata_gaps"))
             if any(key in source for key in ("limit", "max_results", "sample_limit")):
                 raise ValueError(f"sources[{index}] venue cannot use a result limit; conference metadata must be complete")
             if any(source.get(key) for key in ("queries", "categories", "tracks")):
@@ -764,44 +844,16 @@ def validate_plan(plan: Any) -> dict[str, Any]:
             raise ValueError(f"Selected source {channel_id} conflicts with an exclude decision")
     for channel_id in sorted(included_channels - selected_channels):
         raise ValueError(f"Included channel {channel_id} requires a matching source")
-    if workflow["mode"] == "comprehensive" and not request_scope["user_specified_time"] and not request_scope["user_specified_channels"]:
-        as_of = date_text(request_scope.get("as_of_date"))
-        if not as_of:
-            raise ValueError("Default research scope requires request_scope.as_of_date")
-        as_of_date = date.fromisoformat(as_of)
-        month = as_of_date.month - DEFAULT_ARXIV_TRAILING_CALENDAR_MONTHS
-        year = as_of_date.year
-        if month <= 0:
-            month += 12
-            year -= 1
-        trailing_start = date(year, month, min(as_of_date.day, calendar.monthrange(year, month)[1])).isoformat()
-        baseline_venues = {canonical(value) for value in DEFAULT_BASELINE_VENUES}
-        venue_ids = {canonical(source.get("venue_id")) for source in plan["sources"] if clean(source.get("type")).lower() == "venue"}
-        if not baseline_venues.issubset(venue_ids):
-            raise ValueError("Default research scope requires every configured baseline venue")
-        arxiv_sources = [source for source in plan["sources"] if clean(source.get("type")).lower() == "arxiv"]
-        if len(arxiv_sources) != 1 or date_text(arxiv_sources[0].get("start_date")) != trailing_start or date_text(arxiv_sources[0].get("end_date")) != as_of:
-            raise ValueError("Default research scope requires exactly one arXiv source covering the trailing six calendar months")
-        for source in plan["sources"]:
-            kind = clean(source.get("type")).lower()
-            if kind == "venue" and source.get("latest_usable_year") is not True:
-                raise ValueError("Every default-scope conference must be resolved to its latest usable metadata year")
-        adaptive = [source for source in plan["sources"] if not (clean(source.get("type")).lower() == "venue" and canonical(source.get("venue_id")) in baseline_venues) and clean(source.get("type")).lower() != "arxiv"]
-        if not DEFAULT_ADAPTIVE_CHANNEL_MINIMUM <= len(adaptive) <= DEFAULT_ADAPTIVE_CHANNEL_MAXIMUM:
-            raise ValueError("Default research scope has an invalid topic-adaptive channel count")
-        for source in adaptive:
-            kind = clean(source.get("type")).lower()
-            if kind != "venue" and (date_text(source.get("start_date")) != trailing_start or date_text(source.get("end_date")) != as_of):
-                raise ValueError("Adaptive non-conference channels must use the same trailing six-month window as arXiv")
     return plan
 
 
 def _cache_fresh(payload: dict[str, Any], max_age_days: float) -> bool:
     try:
         stamp = datetime.fromisoformat(str(payload.get("fetched_at") or "").replace("Z", "+00:00"))
-    except ValueError:
+        age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    except (ValueError, TypeError):
         return False
-    return (datetime.now(timezone.utc) - stamp).total_seconds() <= max(0.0, max_age_days) * 86400
+    return 0 <= age <= max(0.0, max_age_days) * 86400
 
 
 def _source_cache_path(spec: dict[str, Any], cache_key: str) -> Path:
@@ -830,6 +882,7 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
         return papers, {
             "status": "cache_hit" if source_receipt.get("cache_status") == "hit" else "cache_miss",
             "count": len(papers),
+            **({"cache_path": source_receipt["cache_path"]} if source_receipt.get("cache_path") else {}),
             "details": source_receipt,
         }
     channel = channel_for_spec(spec)
@@ -862,10 +915,11 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
         if policy == "only":
             raise FileNotFoundError(f"No usable metadata cache for source {candidate_key}")
         selected_cache.clear()
-        return channel.metadata.fetcher(runtime_spec)
+        return channel.metadata.fetcher({**runtime_spec,"_cache_policy":policy,"_metadata_cache_max_age_days":max_age_days})
 
     papers, source_receipt = channel.fetch_metadata(spec, fetch_exact=fetch_exact)
-    if kind == "venue" and source_receipt.get("complete_catalog") is not True:
+    allow_partial = spec.get("allow_metadata_gaps") is True
+    if source_receipt.get("complete_catalog") is not True and not allow_partial:
         raise RuntimeError("Venue adapter did not prove complete-catalog acquisition")
     effective_years = [int(value) for value in source_receipt.get("effective_years") or []]
     if len(effective_years) != 1:
@@ -873,6 +927,9 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
     effective_spec = {**spec, "years": effective_years}
     cache_path = channel.metadata_cache_path(effective_spec)
     if selected_cache:
+        if channel.id == "icml":
+            from .channels.icml import clean_paper_links
+            papers = [clean_paper_links(row) for row in papers]
         cached_payload = selected_cache["payload"]
         return papers, {
             "status": "cache_hit",
@@ -893,6 +950,29 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
     }
     complete, audit = channel.validate_cache(payload, effective_spec)
     if not complete:
+        # These adapters can exhaust a DOI-bound secondary index without
+        # establishing publisher-wide coverage. Retain the verified records
+        # only when the plan permits gaps; never promote this to a full cache.
+        evidence = source_receipt.get("catalog_completion_evidence") or {}
+        verified_partial = (
+            allow_partial
+            and source_receipt.get("status") == "partial"
+            and source_receipt.get("complete_catalog") is False
+            and source_receipt.get("publisher_catalog_complete") is False
+            and evidence.get("kind") in {"crossref_registered_proceedings", "historical_acm_dblp_proceedings"}
+            and source_receipt.get("exhausted") is True
+            and source_receipt.get("truncated") is False
+            and bool(source_receipt.get("exhaustion_proof"))
+            and bool(clean(source_receipt.get("coverage_scope")))
+            and all(audit.get(key) is True for key in (
+                "source_binding_ok", "cache_key_ok", "payload_binding_ok", "row_binding_ok",
+                "receipt_binding_ok", "adapter_ok", "catalog_completion_evidence_ok", "metadata_completeness_ok",
+            ))
+        )
+        if verified_partial:
+            source_receipt.update(metadata_audit=audit, cache_write="skipped_incomplete_catalog")
+            return normalized, {"status": "not_cached_partial", "fetched_at": payload["fetched_at"],
+                                "count": len(normalized), "details": source_receipt}
         raise RuntimeError(
             "Conference metadata cannot be cached until its source, year, "
             f"catalog size, identities, and abstracts are proven: {audit}"
@@ -903,23 +983,185 @@ def fetch_source(spec: dict[str, Any], *, policy: str, max_age_days: float) -> t
 
 
 def deduplicate(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_identity: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        key = row["identity"]
-        current = by_identity.get(key)
-        if current is None:
-            by_identity[key] = row
+    """Merge duplicate records, retaining status evidence and version boundaries.
+
+    Titles alone do not establish identity. A shared stable identifier may join
+    a DOI record to a PMC-only record, but contradictory identifiers never do.
+    The selected version's title/abstract are kept together, not spliced.
+    """
+    def preference(row: dict[str, Any]) -> tuple[int, int, int]:
+        kind = clean(row.get("source_type") or row.get("channel")).lower()
+        ids = row.get("identifiers") or {}
+        version = clean(ids.get("biorxiv_version"))
+        if ids.get("arxiv_versioned_id"):
+            match = re.search(r"v(\d+)$", clean(ids["arxiv_versioned_id"]))
+            version = match.group(1) if match else ""
+        return (3 if kind == "venue" else 2 if kind in {"arxiv", "biorxiv"} else 1, int(version) if version.isdigit() else 0, len(clean(row.get("abstract"))))
+
+    def aliases(row):
+        ids = row.get("identifiers") or {}
+        kind = clean(row.get("source_type") or row.get("channel")).lower()
+        if kind == "openreview_submissions" and clean(ids.get("openreview_id")):
+            return {("submission", clean(ids.get("openreview_id")))}
+        if kind == "arxiv" and clean(ids.get("arxiv_id")):
+            return {("arxiv", clean(ids.get("arxiv_id")).lower())}
+        values = {(key, clean(ids.get(key)).lower()) for key in ("doi", "pmcid", "pmid", "europepmc_id") if clean(ids.get(key))}
+        # A known identity still supports old normalized records with few IDs.
+        values = values or {("identity", clean(row.get("identity")))}
+        if kind in {"arxiv", "openreview_submissions"}:
+            return {(kind + "_" + key, value) for key, value in values}
+        if _preprint_record(row):
+            return {("preprint_" + key, value) for key, value in values}
+        return values
+
+    def identifiers(row):
+        ids = row.get("identifiers") or {}
+        return tuple(clean(ids.get(k)) if k == "openreview_id" else clean(ids.get(k)).lower()
+                     for k in ("doi", "pmcid", "pmid", "arxiv_id", "openreview_id"))
+
+    def union(values):
+        found = {}
+        for value in values:
+            found.setdefault(json.dumps(value, sort_keys=True, ensure_ascii=False), copy.deepcopy(value))
+        return list(found.values())
+
+    def combine(left, right):
+        if isinstance(left, dict) and isinstance(right, dict):
+            out = copy.deepcopy(left)
+            for key, value in right.items():
+                out[key] = combine(out[key], value) if key in out else copy.deepcopy(value)
+            return out
+        if isinstance(left, list) and isinstance(right, list):
+            return union(left + right)
+        return copy.deepcopy(left if left not in (None, "", [], {}) else right)
+
+    def evidence_source(row):
+        meta = row.get("metadata") or {}
+        return {"channel": row.get("channel") or row.get("source_type"), "url": row.get("url", ""),
+                "identifiers": copy.deepcopy(row.get("identifiers") or {}),
+                "published": row.get("published", ""), "updated": row.get("updated", ""),
+                "metadata": {k: copy.deepcopy(meta[k]) for k in ("is_retracted", "corrections", "versions", "relations", "updates", "publication_types", "publication_dates", "publication_status", "article_type_evidence", "cited_by_count", "citation_source") if k in meta}}
+
+    def merge(left, right):
+        preferred, other = (right, left) if preference(right) > preference(left) else (left, right)
+        left_index = clean((left.get("identifiers") or {}).get("europepmc_id"))
+        right_index = clean((right.get("identifiers") or {}).get("europepmc_id"))
+        if (left_index and left_index == right_index
+                and all(clean(row.get("source_type") or row.get("channel")).lower() == "europepmc" for row in (left, right))):
+            # Overlapping query caches may contain different snapshots of the
+            # same indexed record. Its version/revision outranks abstract length;
+            # version numbers from distinct index records are not comparable.
+            def snapshot_preference(row):
+                version = clean(row.get("version"))
+                return (int(version) if version.isdigit() else 0,
+                        date_text(row.get("updated")), len(clean(row.get("abstract"))))
+            preferred, other = (right, left) if snapshot_preference(right) > snapshot_preference(left) else (left, right)
+        out = copy.deepcopy(preferred)
+        out["identifiers"] = combine(preferred.get("identifiers") or {}, other.get("identifiers") or {})
+        a, b = preferred.get("metadata") or {}, other.get("metadata") or {}
+        out["metadata"] = copy.deepcopy(a)
+        for field in ("corrections", "versions", "relations", "updates", "publication_types", "publication_dates", "related_versions", "author_affiliations", "identity_conflicts"):
+            if field in b:
+                out["metadata"][field] = combine(a.get(field), b[field])
+        if not a.get("article_type_evidence") and b.get("article_type_evidence"):
+            out["metadata"]["article_type_evidence"] = copy.deepcopy(b["article_type_evidence"])
+        out["metadata"]["is_retracted"] = a.get("is_retracted") is True or b.get("is_retracted") is True
+        if a.get("is_publication_notice") or b.get("is_publication_notice"):
+            out["metadata"]["is_publication_notice"] = True
+            out["metadata"]["publication_notice_type"] = a.get("publication_notice_type") or b.get("publication_notice_type")
+        out["metadata"]["source_records"] = union((a.get("source_records") or [evidence_source(preferred)]) + (b.get("source_records") or [evidence_source(other)]))
+        previous_ids = other.get("identifiers") or {}
+        selected_ids = preferred.get("identifiers") or {}
+        if any(previous_ids.get(key) and previous_ids.get(key) != selected_ids.get(key) for key in ("biorxiv_version", "arxiv_versioned_id")):
+            out["metadata"]["related_versions"] = union((out["metadata"].get("related_versions") or []) + [{
+                "relationship": "other_preprint_version", "identity": other.get("identity"),
+                "identifiers": copy.deepcopy(previous_ids), "url": other.get("url", ""),
+                "published": other.get("published", ""), "source": other.get("url", ""),
+            }])
+        routes = set(left.get("discovered_via") or []) | set(right.get("discovered_via") or [])
+        routes.update(clean(item.get("channel") or item.get("source_type")) for item in (left, right))
+        out["discovered_via"] = sorted(routes - {""})
+        source_indices = set(left.get("discovery_source_indices") or []) | set(right.get("discovery_source_indices") or [])
+        if source_indices:
+            out["discovery_source_indices"] = sorted(source_indices)
+        out["identity"] = paper_identity(out)
+        return out
+
+    # Resolve whole connected sets before attaching evidence. An identifier-only
+    # record may point to incompatible papers discovered later in another source.
+    parents = list(range(len(rows)))
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    owners = {}
+    for i, row in enumerate(rows):
+        for alias in aliases(row):
+            parents[root(i)] = root(owners.setdefault(alias, i))
+    components = {}
+    for i, row in enumerate(rows):
+        components.setdefault(root(i), []).append(row)
+
+    result = []
+    for records in components.values():
+        if len(records) == 1:
+            result.append(copy.deepcopy(records[0]))
             continue
-        current_is_venue = clean(current.get("source_type")).lower() == "venue"
-        row_is_venue = clean(row.get("source_type")).lower() == "venue"
-        preferred = row if row_is_venue and not current_is_venue else current
-        if row_is_venue == current_is_venue and len(clean(row.get("abstract"))) > len(clean(current.get("abstract"))):
-            preferred = row
-        alternate = current if preferred is row else row
-        if len(clean(alternate.get("abstract"))) > len(clean(preferred.get("abstract"))):
-            preferred = {**preferred, "abstract": alternate.get("abstract", "")}
-        by_identity[key] = preferred
-    return list(by_identity.values())
+        signatures = [identifiers(r) for r in records]
+        conflict = any(len(set(column) - {""}) > 1 for column in zip(*signatures))
+        partitions = {}
+        for row, signature in zip(records, signatures):
+            # In a conflicting component collapse only identical identifying
+            # evidence. Retain incomplete records separately for inspection.
+            key = (signature, frozenset(aliases(row))) if conflict else None
+            if key in partitions:
+                partitions[key] = merge(row, partitions[key])
+            else:
+                partitions[key] = copy.deepcopy(row)
+        if conflict:
+            choices = list(partitions.values())
+            for row in choices:
+                alternatives = [r for r in choices if r is not row and aliases(r) & aliases(row)]
+                meta = row.setdefault("metadata", {})
+                meta["identity_conflicts"] = union((meta.get("identity_conflicts") or []) + [
+                    {"identity": r["identity"], "identifiers": r.get("identifiers", {})} for r in alternatives])
+        result.extend(partitions.values())
+
+    preprint_keys = {row["identity"] for row in result if _preprint_record(row)}
+    for row in result:
+        if row["identity"] in preprint_keys and not _preprint_record(row):
+            row["identity"] = _publication_locator(row) or row["identity"]
+    alias_identities: dict[tuple[str, str], set[str]] = {}
+    for row in result:
+        link_ids = aliases(row)
+        # Relations from Europe PMC name the original source/ID, independent
+        # of the publication-stage namespace used for merging.
+        index_id = clean((row.get("identifiers") or {}).get("europepmc_id")).lower()
+        if index_id:
+            link_ids.add(("europepmc_id", index_id))
+        for alias in link_ids:
+            alias_identities.setdefault(alias, set()).add(row["identity"])
+    for row in result:
+        ids, meta = row.get("identifiers") or {}, row.setdefault("metadata", {})
+        related = list(meta.get("related_versions") or [])
+        published_doi = clean(ids.get("published_doi")).lower()
+        if published_doi:
+            related.append({"relationship": "published_as", "identity": "doi:" + published_doi, "source": row.get("url", "")})
+        if clean(row.get("source_type") or row.get("channel")) == "arxiv" and clean(ids.get("doi")):
+            related.append({"relationship": "journal_doi_reported_by_arxiv", "identity": "doi:" + clean(ids["doi"]).lower(), "source": row.get("url", "")})
+        if related:
+            for relation in related:
+                identifier = clean(relation.get("identity"))
+                kind, separator, value = identifier.partition(":")
+                resolved = alias_identities.get((kind, value.lower()), set()) if separator else set()
+                if len(resolved) == 1 and next(iter(resolved)) != identifier:
+                    relation["indexed_identity"] = identifier
+                    relation["identity"] = next(iter(resolved))
+            meta["related_versions"] = union(related)
+    return result
 
 
 def catalog(query: str = "") -> dict[str, Any]:

@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import os
 import re
+import unicodedata
 import shutil
 import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
-import fitz
+import pymupdf as fitz
 from bs4 import BeautifulSoup
 from filelock import FileLock
 
@@ -22,7 +25,8 @@ from .channels import channel_for_paper
 from .channels.arxiv import exact_title_pdf_candidates, official_pdf_candidate as arxiv_pdf_candidate
 from .channels.acm_shared import acm_pdf_content
 from .channels.shared import google_docs_viewer_url
-from .http import bounded_request_policy, cooldown_remaining, get, receipt, service_call, service_for
+from .http import semantic_scholar_headers, bounded_request_policy, cooldown_remaining, get, receipt, create_openreview_client, openreview_retry_history, service_for, redact_message, redact_receipt
+from .channels.fulltext_common import explicit_identifier_conflicts
 from .metadata import clean, paper_identity
 from .storage import DATA_ROOT, FULLTEXT_CACHE_ROOT, now_iso, read_json, safe_write_target, stable_hash, update_run, write_json, write_text
 
@@ -42,14 +46,11 @@ def _openalex_params() -> dict[str, str]:
     return {"api_key": api_key} if api_key else {}
 
 
-def _semantic_scholar_headers() -> dict[str, str]:
-    api_key = clean(os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or os.environ.get("S2_API_KEY"))
-    return {"x-api-key": api_key} if api_key else {}
-
-
 def _title_tokens(value: Any) -> set[str]:
     stop = {"a", "an", "and", "for", "in", "of", "on", "the", "to", "toward", "towards", "with", "via", "using"}
-    normalized = re.sub(r"[\u2010-\u2015]", "-", clean(value))
+    normalized = re.sub(r"[\u2010-\u2015]", "-", unicodedata.normalize("NFKC", clean(value)))
+    # U+00AD is a discretionary layout break, including at a PDF line wrap.
+    normalized = re.sub(r"\u00ad\s*", "", normalized)
     return {token.lower() for token in re.findall(r"[A-Za-z0-9]+", normalized) if len(token) >= 2 and token.lower() not in stop}
 
 
@@ -65,6 +66,9 @@ def _author_family_tokens(value: Any) -> set[str]:
     names = [clean(item) for item in value] if isinstance(value, list) else re.split(r"[,;]", clean(value))
     families = set()
     for name in names:
+        # Citation metadata may use "Family, Given"; PDF author lines usually do not.
+        name = name.split(",", 1)[0] if "," in name else name
+        name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
         parts = [part.lower() for part in re.findall(r"[A-Za-z][A-Za-z-]+", name)]
         if parts:
             families.add(parts[-1])
@@ -76,7 +80,7 @@ def _best_full_text_title(paper: dict[str, Any], text: str) -> tuple[str, float,
     lines = []
     for raw_line in str(text or "").splitlines():
         line = re.sub(r"\s+", " ", raw_line).strip()[:240].rstrip()
-        if not line:
+        if not line or re.fullmatch(r"\d{3,4}",line):
             continue
         lower = line.lower()
         if lower.startswith(("abstract", "references", "acknowledgments", "acknowledgements")):
@@ -94,15 +98,43 @@ def _best_full_text_title(paper: dict[str, Any], text: str) -> tuple[str, float,
     for start in range(min(10, len(lines))):
         for count in range(1, min(10, len(lines) - start) + 1):
             candidate = " ".join(lines[start:start + count])
-            candidate = re.sub(r"([A-Za-z]{2,})-\s+([A-Za-z]{1,3})(?=\b)", r"\1\2", candidate)
-            candidate = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1 \2", candidate)
-            candidate = re.sub(r"\s+", " ", candidate).strip()
-            similarity = _title_similarity(expected_title, candidate)
-            if similarity > best_similarity:
-                best_title, best_similarity = candidate, similarity
+            # PDF wrap fragments can be any length (e.g. FOUNDA- TION).
+            # Also keep the unjoined variant for actual compound words.
+            for variant in (candidate, re.sub(r"(?<=[A-Za-z])-\s+(?=[A-Za-z])", "", candidate)):
+                variant = re.sub(r"\s+", " ", variant).strip()
+                similarity = _title_similarity(expected_title, variant)
+                if similarity > best_similarity:
+                    best_title, best_similarity = variant, similarity
     expected_authors = _author_family_tokens(paper.get("authors"))
-    observed_tokens = {token.lower() for token in re.findall(r"[A-Za-z][A-Za-z-]+", " ".join(lines))}
-    author_overlap = len(expected_authors & observed_tokens)
+    byline = " ".join(lines)
+    # TeX PDFs may extract a diaeresis before the vowel (R¨ugamer). The
+    # publisher may spell the same name with ue, oe or ae in its metadata.
+    byline = re.sub(r"¨([aouAOU])", lambda m: unicodedata.normalize("NFC", m[1] + "\u0308"), byline)
+    transliterated = byline.translate(str.maketrans({"ü": "ue", "ö": "oe", "ä": "ae",
+                                                     "Ü": "Ue", "Ö": "Oe", "Ä": "Ae"}))
+    author_text = unicodedata.normalize("NFKD", byline + " " + transliterated).encode("ascii", "ignore").decode("ascii")
+    observed_tokens = {token.lower() for token in re.findall(r"[A-Za-z][A-Za-z-]+", author_text)}
+    collective_labels = {"team", "consortium", "collaboration", "group"}
+    matched_authors = (expected_authors & observed_tokens) - collective_labels
+    # PDF text extraction joins superscript letter affiliations to surnames.
+    # Strip only an observed affiliation marker after a complete expected name.
+    affiliation_letters={m.group(1).lower() for line in lines if (m:=re.match(r"^([a-z]{1,2})(?=[A-Z])",line))}
+    for name in paper.get("authors") or []:
+        name=" ".join(reversed(str(name).split(",",1))) if "," in str(name) else str(name)
+        normalized=unicodedata.normalize("NFKD",name).encode("ascii","ignore").decode("ascii")
+        words=re.findall(r"[A-Za-z][A-Za-z-]+",normalized)
+        if len(words)<2:continue
+        family=words[-1].lower()
+        if family in collective_labels:
+            if re.search(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", author_text, re.I):
+                matched_authors.add(family)
+            continue
+        if family in matched_authors:continue
+        for marker in affiliation_letters:
+            pattern=r"\b"+r"\s+".join(re.escape(w) for w in words)+re.escape(marker)+r"(?=[\s,;*†∗]|$)"
+            if re.search(pattern,author_text,re.I):
+                matched_authors.add(family);break
+    author_overlap=len(matched_authors)
     return best_title, best_similarity, author_overlap
 
 
@@ -126,10 +158,24 @@ def _identity_validation(
     attempt: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     channel = channel_for_paper(paper)
+    attempt = attempt if isinstance(attempt, dict) else {}
+    metadata = paper.get("metadata") or {}
+    declared = metadata.get("proceedings_pdf_url") or metadata.get("pmlr_citation_pdf_url")
+    if declared and (attempt.get("requested_url") != declared or attempt.get("url") != declared
+                     or attempt.get("status_code") not in range(200, 300)
+                     or attempt.get("kind") not in channel.fulltext.official_candidate_kinds):
+        return False, {"channel": channel.id, "accepted": False, "reason": "proceedings_declared_pdf_mismatch"}
+    if declared and metadata.get("pdf_crc32") and metadata["pdf_crc32"].lower() != attempt.get("verified_crc32"):
+        return False, {"channel": channel.id, "accepted": False, "reason": "publisher_checksum_not_verified"}
+    conflicts = explicit_identifier_conflicts(paper, text, attempt)
+    if conflicts:
+        return False, {"channel": channel.id, "identifier_conflicts": conflicts, "accepted": False}
+    if attempt.get("kind") == "public_declared_pdf":
+        return _public_candidate_identity(paper, text, attempt)
     return channel.validate_fulltext_identity(
         paper,
         text,
-        attempt if isinstance(attempt, dict) else {},
+        attempt,
         _identity_ok(paper, text),
     )
 
@@ -170,7 +216,6 @@ def _title_key(value: Any) -> str:
 
 
 def _openreview_client():
-    import openreview
 
     settings = openreview_settings()
     identity = (settings["username"], settings["authenticated"])
@@ -179,18 +224,11 @@ def _openreview_client():
         if cached_client is not None:
             return cached_client[0], {**cached_client[1], "client_reused": True}
 
-        def create():
-            return openreview.api.OpenReviewClient(
-                baseurl="https://api2.openreview.net",
-                username=settings["username"] or None,
-                password=settings["password"] or None,
-            )
-
-        client, retry_history = service_call("openreview", create, max_attempts=5)
+        client = create_openreview_client()
         client_settings = {
             "authenticated": settings["authenticated"],
             "client_reused": False,
-            "login_retry_history": retry_history,
+            "login_retry_history": openreview_retry_history(client),
         }
         _openreview_client_cache[identity] = (client, client_settings)
         return client, client_settings
@@ -203,24 +241,32 @@ def _authenticated_openreview_pdf(paper: dict[str, Any]) -> tuple[bytes, dict[st
         return b"", {**attempt, "accepted": False, "reason": "openreview_id_missing"}
     try:
         client, settings = _openreview_client()
+        attachment_fetcher = channel_for_paper(paper).fulltext.authenticated_attachment
+        if attachment_fetcher is not None:
+            return attachment_fetcher(paper, client)
+        note=client.get_note(note_id)
+        if "everyone" not in (getattr(note,"readers",None) or []):
+            return b"",{**attempt,"accepted":False,"reason":"note_not_public"}
         failures = []
         for field_name in ("pdf", "originally_submitted_PDF"):
+            field=(getattr(note,"content",None) or {}).get(field_name)
+            if field is None or (isinstance(field,dict) and field.get("readers") is not None and "everyone" not in field["readers"]):
+                failures.append({"field_name":field_name,"reason":"attachment_not_public_or_not_declared"})
+                continue
             try:
-                content, retry_history = service_call(
-                    "openreview",
-                    lambda: client.get_attachment(field_name=field_name, id=note_id),
-                    max_attempts=5,
-                )
+                content = client.get_attachment(field_name=field_name, id=note_id)
+                retry_history = openreview_retry_history(client)
             except Exception as exc:
                 failures.append({
                     "field_name": field_name,
                     "error_type": type(exc).__name__,
-                    "message": str(exc)[:300],
+                    "message": redact_message(exc)[:300],
                     "retry_history": list(getattr(exc, "_taste_retry_history", []) or []),
                 })
                 continue
             attempt.update({
                 "authenticated": settings["authenticated"],
+                "public_note": True,"attachment_public": True,
                 "attachment_field": field_name,
                 "content_length": len(content or b""),
                 "retry_history": retry_history,
@@ -239,30 +285,204 @@ def _authenticated_openreview_pdf(paper: dict[str, Any]) -> tuple[bytes, dict[st
         reason = "authentication_failed" if any(token in failure_text for token in ("auth", "credential", "password", "401")) else "attachment_not_available"
         return b"", {**attempt, "accepted": False, "reason": reason, "attachment_fallbacks": failures}
     except Exception as exc:
-        message = str(exc)[:500]
+        message = redact_message(exc)[:500]
         lower = message.lower()
         reason = "authentication_failed" if any(token in lower for token in ("auth", "credential", "password", "401")) else "attachment_not_available" if "404" in lower else "openreview_client_error"
-        return b"", {**attempt, "accepted": False, "reason": reason, "error_type": type(exc).__name__, "message": message}
+        return b"", {**attempt, "accepted": False, "reason": reason, "error_type": type(exc).__name__, "message": message,
+                     "retry_history":list(getattr(exc,"_taste_retry_history",[]) or [])}
+
+
+def _arxiv_front_page(paper, pdf_path, audit):
+    """Check a printed version even when the normal title and byline match."""
+    with fitz.open(pdf_path) as doc:
+        page = doc[0]
+        printed = page.get_text()
+        # The repository stamp includes the subject and date; a paper can also
+        # mention other arXiv IDs in the text or in a footnote.
+        stamps = {s.lower() for s in re.findall(
+            r"(?im)^\s*arxiv:\s*([\w./-]+v[1-9]\d*)[ \t]+\[[\w.-]+\][ \t]+\d{1,2} [A-Za-z]+ \d{4}\s*$", printed)}
+        if stamps and stamps != {audit["required_arxiv_versioned_id"]}:
+            return {"accepted": False, "conflicting_printed_versions": sorted(stamps)}
+        if audit["accepted"]:
+            return {}
+        blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT | fitz.TEXT_INHIBIT_SPACES)["blocks"]
+        lines = ["".join(span["text"] for span in line["spans"]
+                         if not (span["flags"] & 1 and re.fullmatch(r"[a-z0-9,*†‡\s]+", span["text"], re.I)))
+                 for block in blocks for line in block.get("lines", [])]
+        if _identity_ok(paper, "\n".join(lines)):
+            return {"accepted": True, "arxiv_front_page_evidence": "first_page_spans"}
+        # Some authors registered a different subtitle for this same version.
+        authors = _author_family_tokens(paper.get("authors"))
+        title = clean((doc.metadata or {}).get("title")).casefold()
+        if (stamps and authors and title == clean(paper.get("title")).casefold() and title
+                and _best_full_text_title(paper, printed)[2] == len(authors)):
+            return {"accepted": True, "arxiv_front_page_evidence": "stamped_pdf_title_and_byline"}
+    return {}
+
+
+def _pdf_identity_validation(paper, text, pdf_path, attempt):
+    identity_ok, audit = _identity_validation(paper, text, attempt)
+    if audit.get("exact_official_pdf_locator_match") and audit.get("official_candidate_kind_match"):
+        audit.update(_arxiv_front_page(paper, pdf_path, audit))
+        if audit.get("conflicting_printed_versions"):
+            return False, audit
+        identity_ok = audit["accepted"]
+        if not identity_ok and "appendix" in text[:1200].casefold():
+            from .channels.arxiv import linked_contributor_roster
+            roster = linked_contributor_roster(paper, pdf_path, attempt)
+            if roster is not None:
+                audit["linked_contributor_roster"] = roster
+                identity_ok = audit["accepted"] = roster["accepted"]
+    if not identity_ok and audit.get("publisher_declared_doi_bound_pdf"):
+        from .channels.journal import validate_pdf_layout
+        layout=validate_pdf_layout(paper,pdf_path);audit["publisher_layout"]=layout
+        if layout["accepted"]:identity_ok=True;audit["accepted"]=True
+    if not identity_ok and audit.get("doi_bound_locator"):
+        from .channels.journal import validate_pdf_citation_page
+        citation=validate_pdf_citation_page(paper,pdf_path,attempt);audit["publisher_citation_page"]=citation
+        if citation["accepted"]:identity_ok=True;audit["accepted"]=True
+    return identity_ok,audit
 
 
 def _validate_pdf_content(paper: dict[str, Any], content: bytes, target_dir: Path, attempt: dict[str, Any]) -> tuple[str, Path | None, dict[str, Any]]:
     if not content.startswith(b"%PDF"):
         return "", None, {**attempt, "accepted": False, "reason": "not_pdf"}
+    expected=attempt.get("expected_md5")
+    if expected and hashlib.md5(content).hexdigest()!=expected:
+        return "", None, {**attempt,"accepted":False,"reason":"advertised_checksum_mismatch"}
+    if expected:attempt["advertised_checksum_verified"]=True
+    metadata = paper.get("metadata") or {}
+    if metadata.get("proceedings_pdf_url") and metadata.get("pdf_crc32"):
+        observed = f"{zlib.crc32(content):08x}"
+        if observed != metadata["pdf_crc32"].lower():
+            return "", None, {**attempt, "accepted": False, "reason": "publisher_crc32_mismatch"}
+        attempt["verified_crc32"] = observed
     pdf_path = target_dir / "paper.pdf"
     pdf_path.write_bytes(content)
     try:
         text = _pdf_text(pdf_path)
         body_ok = _body_ok(text)
-        identity_ok, identity_audit = _identity_validation(paper, text, attempt)
+        identity_ok, identity_audit = _pdf_identity_validation(paper,text,pdf_path,attempt)
         attempt.update({"text_chars": len(text), "body_ok": body_ok, "identity_ok": identity_ok, "identity_audit": identity_audit})
         if body_ok and identity_ok:
             attempt["accepted"] = True
             return text, pdf_path, attempt
         attempt.update({"accepted": False, "reason": "full_text_or_identity_validation_failed"})
     except Exception as exc:
-        attempt.update({"accepted": False, "reason": "pdf_parse_failed", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+        attempt.update({"accepted": False, "reason": "pdf_parse_failed", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     pdf_path.unlink(missing_ok=True)
     return "", None, attempt
+
+
+def _public_url(value: Any) -> str:
+    """Candidate ingress is for public HTTPS documents, not local/authenticated URLs."""
+    import ipaddress
+    url = clean(value)
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.port not in {None, 443}:
+        raise ValueError("Public full-text candidates require credential-free HTTPS URLs")
+    if parsed.hostname.lower() in {"localhost", "localhost.localdomain"} or parsed.hostname.endswith(".local"):
+        raise ValueError("Public full-text candidates cannot use local hosts")
+    try:
+        if not ipaddress.ip_address(parsed.hostname).is_global:
+            raise ValueError("Public full-text candidates cannot use private addresses")
+    except ValueError as exc:
+        if "private addresses" in str(exc):
+            raise
+    if redact_message(url) != url:
+        raise ValueError("Public full-text candidates cannot contain query credentials")
+    return url
+
+
+def _public_request_url(value: str) -> None:
+    """Validate each public-ingress destination before the governed HTTP fetch.
+
+    DNS is checked immediately before requesting; this is a public-source guard,
+    not a connection-pinned network sandbox against a hostile DNS rebinding server.
+    """
+    import ipaddress
+    import socket
+    url = _public_url(value)
+    host = urlparse(url).hostname
+    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+        raise ValueError("Public full-text candidate DNS must resolve only to public addresses")
+
+
+def _public_page_binding(html: str, page_url: str, pdf_url: str, doi: str) -> bool:
+    from .article_types import publisher_dois
+    soup = BeautifulSoup(html, "html.parser")
+    links = {urljoin(page_url, clean(node.get("content") or node.get("href")))
+             for node in soup.select('meta[name="citation_pdf_url"], meta[name="eprints.document_url"], a[href]')}
+    return doi in publisher_dois(soup) and pdf_url in links
+
+
+def _public_pdf_candidates(paper: dict[str, Any], target_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    entries = (paper.get("metadata") or {}).get("public_fulltext_candidates") or []
+    if not entries:
+        return [], []
+    if channel_for_paper(paper).id not in {"journal", "europepmc"}:
+        raise ValueError("Public candidate supplementation is limited to identified journal/index papers")
+    if not isinstance(entries, list) or len(entries) > 5:
+        raise ValueError("Supply at most five public full-text candidates per paper")
+    doi = _identifier(paper, "doi").lower()
+    candidates, attempts = [], []
+    for index, entry in enumerate(entries):
+        attempt = {"kind": "public_fulltext_source", "accepted": False}
+        try:
+            if not isinstance(entry, dict) or not doi or clean(entry.get("doi")).lower() != doi:
+                raise ValueError("Public candidate DOI must match the identified paper")
+            pdf_url, source_url = _public_url(entry.get("url")), _public_url(entry.get("source_url"))
+            attempt.update(url=source_url, requested_url=source_url)
+            remaining = cooldown_remaining(service_for(source_url))
+            if remaining > 0:
+                attempt.update(status="skipped_persisted_cooldown", service=service_for(source_url), cooldown_remaining_seconds=remaining)
+                attempts.append(attempt)
+                continue
+            with bounded_request_policy(max_attempts=2, max_wait_seconds=5, wall_timeout_seconds=45):
+                response = get(source_url, timeout=30, url_validator=_public_request_url)
+            attempt.update(receipt(response))
+            response.raise_for_status()
+            _public_url(response.url)
+            if not _public_page_binding(response.text, response.url, pdf_url, doi):
+                raise ValueError("Source page must declare the matching DOI and link the exact PDF")
+            version = clean(entry.get("version"))
+            if version and version.casefold() not in BeautifulSoup(response.text, "html.parser").get_text(" ").casefold():
+                raise ValueError("Candidate version is not declared on the public source page")
+            page_path = target_dir / f"public_source_{index + 1}.html"
+            page_path.write_text(response.text, encoding="utf-8")
+            proof = {"doi": doi, "source_url": source_url, "resolved_source_url": response.url,
+                     "pdf_url": pdf_url, "version": version or "not_declared",
+                     "source_path": str(page_path), "source_sha256": _file_sha256(page_path)}
+            candidates.append({"url": pdf_url, "kind": "public_declared_pdf", "public_source": proof})
+            attempt.update(reason="doi_and_pdf_link_verified", public_source=proof)
+        except Exception as exc:
+            attempt.update(error_type=type(exc).__name__, message=redact_message(exc)[:500])
+        attempts.append(attempt)
+    return candidates, attempts
+
+
+def _public_candidate_identity(paper: dict[str, Any], text: str, attempt: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    proof = attempt.get("public_source") or {}
+    doi = _identifier(paper, "doi").lower()
+    requested = clean(attempt.get("requested_url") or attempt.get("url"))
+    baseline = _identity_ok(paper, text)
+    source_ok = False
+    try:
+        source = Path(proof.get("source_path") or "")
+        source_ok = bool(channel_for_paper(paper).id in {"journal", "europepmc"}
+                         and doi and proof.get("doi") == doi and requested == proof.get("pdf_url")
+                         and source.is_file() and _file_sha256(source) == proof.get("source_sha256")
+                         and _public_page_binding(source.read_text(encoding="utf-8"), proof.get("resolved_source_url", ""), requested, doi))
+        _public_url(attempt.get("url"))
+    except (OSError, ValueError, TypeError):
+        source_ok = False
+    front = re.split(r"(?im)^\s*(?:references|bibliography)\s*$", text, maxsplit=1)[0][:16000]
+    doi_match = doi in re.sub(r"\s+", "", front.lower()) if doi else False
+    accepted = bool(source_ok and baseline and doi_match)
+    return accepted, {"channel": channel_for_paper(paper).id, "public_source_verified": source_ok,
+                      "front_matter_doi_match": doi_match, "baseline_title_author_ok": baseline,
+                      "read_version": proof.get("version"), "accepted": accepted}
 
 
 def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -274,6 +494,10 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
 
     def add(url: Any, kind: str, **fields: Any) -> None:
         value = clean(url)
+        if owning_channel.id == "icml":
+            from .channels.icml import is_presentation_asset
+            if is_presentation_asset(value):
+                return
         if "arxiv.org" in urlparse(value).netloc.lower():
             delegated = arxiv_pdf_candidate(value)
             if delegated is None:
@@ -331,7 +555,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                     "url": landing_url,
                     "status": "error",
                     "error_type": type(exc).__name__,
-                    "message": str(exc)[:500],
+                    "message": redact_message(exc)[:500],
                 })
     openreview_id = _identifier(paper, "openreview_id")
     if (
@@ -374,7 +598,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                 "kind": "chatpaper_openreview_cache_search",
                 "status": "error",
                 "error_type": type(exc).__name__,
-                "message": str(exc)[:500],
+                "message": redact_message(exc)[:500],
             })
     doi = _identifier(paper, "doi")
     if doi and include_oa_lookups and "openalex_doi" in fallback_routes:
@@ -397,7 +621,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                     add(best.get("pdf_url"), "openalex_best_oa_pdf", identity_evidence=evidence)
                     add(primary.get("pdf_url"), "openalex_primary_pdf", identity_evidence=evidence)
             except Exception as exc:
-                receipts.append({"kind": "openalex_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+                receipts.append({"kind": "openalex_lookup", "status": "error", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     if doi and include_oa_lookups and "unpaywall_doi" in fallback_routes:
         email = clean(os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("RECOMMEND_PAPERS_CONTACT_EMAIL"))
         if email:
@@ -418,7 +642,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                             identity_evidence={"type": "doi", "doi": doi},
                         )
                 except Exception as exc:
-                    receipts.append({"kind": "unpaywall_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+                    receipts.append({"kind": "unpaywall_lookup", "status": "error", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     title = clean(paper.get("title"))
     if include_oa_lookups and title and "semantic_scholar_title" in fallback_routes:
         semantic_cooldown = cooldown_remaining("semantic_scholar")
@@ -430,7 +654,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                     response = get(
                         "https://api.semanticscholar.org/graph/v1/paper/search",
                         params={"query": title, "limit": 5, "fields": "title,authors,openAccessPdf,externalIds"},
-                        headers=_semantic_scholar_headers(),
+                        headers=semantic_scholar_headers(),
                         timeout=30,
                     )
                 receipts.append({"kind": "semantic_scholar_title_lookup", **receipt(response)})
@@ -483,7 +707,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                             )
                         break
             except Exception as exc:
-                receipts.append({"kind": "semantic_scholar_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+                receipts.append({"kind": "semantic_scholar_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     if include_oa_lookups and title and "hal_title" in fallback_routes:
         hal_cooldown = cooldown_remaining("hal")
         if hal_cooldown > 0:
@@ -536,7 +760,7 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
                         )
                         break
             except Exception as exc:
-                receipts.append({"kind": "hal_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+                receipts.append({"kind": "hal_title_lookup", "status": "error", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     if include_oa_lookups and title and "arxiv_title" in fallback_routes:
         delegated, arxiv_receipts = exact_title_pdf_candidates(paper)
         receipts.extend(arxiv_receipts)
@@ -553,13 +777,15 @@ def _candidate_urls(paper: dict[str, Any], *, include_oa_lookups: bool = True) -
     return candidates, receipts
 
 
-def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | None, list[dict[str, Any]]]:
+def _download_pdf(paper: dict[str, Any], target_dir: Path, *, before_oa_lookup=None) -> tuple[str, Path | None, list[dict[str, Any]]]:
     # Derive and try supplied/official locators before making any optional OA
     # index request.  A slow or rate-limited discovery service must not delay a
     # PDF that is already available from the conference.
     candidates, attempts = _candidate_urls(paper, include_oa_lookups=False)
+    metadata = paper.get("metadata") or {}
+    declared = metadata.get("proceedings_pdf_url") or metadata.get("pmlr_citation_pdf_url")
     if (
-        _identifier(paper, "openreview_id")
+        not declared and _identifier(paper, "openreview_id")
         and channel_for_paper(paper).allows_fulltext_fallback(
             "openreview_authenticated"
         )
@@ -626,7 +852,8 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
                                 attempt[key] = resolution[key]
                         attempt.update({"accepted": False, "reason": "acm_pdf_unavailable"})
                 else:
-                    response = get(url, timeout=45)
+                    response = get(url, timeout=min(120, max(1, int(candidate.get("timeout_seconds", 45)))),
+                                   **({"url_validator": _public_request_url} if candidate.get("kind") == "public_declared_pdf" else {}))
                     attempt.update(receipt(response))
                     content = response.content
                     if not response.ok:
@@ -643,13 +870,27 @@ def _download_pdf(paper: dict[str, Any], target_dir: Path) -> tuple[str, Path | 
                         attempts.append(attempt)
                         return text, pdf_path
             except Exception as exc:
-                attempt.update({"accepted": False, "error_type": type(exc).__name__, "message": str(exc)[:500]})
+                attempt.update({"accepted": False, "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
             attempts.append(attempt)
         return "", None
 
+    if declared:
+        candidates = [candidate for candidate in candidates if candidate["url"] == declared]
     text, pdf_path = try_candidates(candidates)
+    if text or declared:
+        return text, pdf_path, attempts
+
+    public_candidates, public_attempts = _public_pdf_candidates(paper, target_dir)
+    attempts.extend(public_attempts)
+    text, pdf_path = try_candidates(public_candidates)
     if text:
         return text, pdf_path, attempts
+
+    if before_oa_lookup:
+        text, pdf_path, extra = before_oa_lookup()
+        attempts.extend(extra)
+        if text or any(item.get("stop_acquisition") for item in extra):
+            return text, pdf_path, attempts
 
     fallback_candidates, lookup_receipts = _candidate_urls(paper, include_oa_lookups=True)
     attempts.extend(lookup_receipts)
@@ -696,38 +937,76 @@ def _html_text(paper: dict[str, Any], url: str) -> tuple[str, dict[str, Any]]:
 
 def _pmc_xml(paper: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     doi = _identifier(paper, "doi")
-    if not doi:
+    known_pmcid = _identifier(paper, "pmcid")
+    if not doi and not known_pmcid:
         return "", []
     remaining = cooldown_remaining("europepmc")
     if remaining > 0:
         return "", [{"kind": "europepmc", "status": "skipped_cooldown", "cooldown_remaining_seconds": round(remaining, 3)}]
     attempts = []
     try:
-        response = get("https://www.ebi.ac.uk/europepmc/webservices/rest/search", params={"query": f'DOI:"{doi}"', "format": "json", "pageSize": 5})
-        attempts.append({"kind": "europepmc_search", **receipt(response)})
-        if not response.ok:
-            return "", attempts
-        results = (((response.json().get("resultList") or {}).get("result")) or [])
+        results = [{"pmcid": known_pmcid}] if known_pmcid else []
+        if not results:
+            response = get("https://www.ebi.ac.uk/europepmc/webservices/rest/search", params={"query": f'DOI:"{doi}"', "format": "json", "pageSize": 5})
+            attempts.append({"kind": "europepmc_search", **receipt(response)})
+            if not response.ok:
+                return "", attempts
+            data = response.json()
+            if "errCode" in data or "error" in data:
+                raise RuntimeError("Europe PMC returned an application error during DOI lookup")
+            results = [item for item in ((data.get("resultList") or {}).get("result") or []) if clean(item.get("doi")).lower() == doi.lower()]
         for item in results:
             pmcid = clean(item.get("pmcid"))
-            if not pmcid:
+            if not re.fullmatch(r"PMC\d+", pmcid):
                 continue
             xml_response = get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML")
             attempt = {"kind": "europepmc_fulltext_xml", "pmcid": pmcid, **receipt(xml_response)}
             if xml_response.ok:
                 root = ET.fromstring(xml_response.content)
-                text = "\n".join(clean(value) for value in root.itertext() if clean(value))
+                body = root.find("body")
+                article_meta = root.find("./front/article-meta")
+                article_ids = {}
+                if article_meta is not None:
+                    for node in article_meta.findall("article-id"):
+                        key, value = node.get("pub-id-type"), clean(node.text)
+                        if key in {"pmc", "pmcid"}:
+                            article_ids["pmcid"] = value if value.upper().startswith("PMC") else f"PMC{value}"
+                        elif key == "doi":
+                            article_ids["doi"] = value.lower()
+                attempt.update({"has_article_body": body is not None and bool(clean(" ".join(body.itertext()))), "article_identifiers": article_ids})
+                if not attempt["has_article_body"]:
+                    attempts.append({**attempt, "accepted": False, "reason": "JATS has no article body"})
+                    continue
+                title_node = root.find("./front/article-meta/title-group/article-title")
+                title = clean(" ".join(title_node.itertext())) if title_node is not None else ""
+                names = [clean(" ".join(node.itertext())) for node in root.findall("./front/article-meta/contrib-group/contrib/name")]
+                text = "\n".join([title, "; ".join(names), *[clean(value) for value in root.itertext() if clean(value)]])
                 identity_ok, identity_audit = _identity_validation(paper, text, attempt)
                 body_ok = _body_ok(text, require_sections=True)
                 attempt.update({"text_chars": len(text), "body_ok": body_ok, "identity_ok": identity_ok, "identity_audit": identity_audit})
                 if body_ok and identity_ok:
+                    # Attachments can be named only in XML attributes. Keep them out of the body check.
+                    assets = []
+                    for element in root.iter():
+                        if element.tag in {"graphic", "inline-graphic", "media", "supplementary-material", "inline-supplementary-material"}:
+                            href = element.get("{http://www.w3.org/1999/xlink}href")
+                            if href:
+                                assets.append(href)
+                    text += "\nSource XML: " + xml_response.url
+                    # Preserve the source's online/print labels and the precision actually supplied.
+                    dates = [ET.tostring(node, encoding="unicode").strip() for node in root.findall("./front/article-meta/pub-date")]
+                    if dates:
+                        text += "\nPublication dates (original XML):\n" + "\n".join(dates)
+                    if assets:
+                        text += "\nReferenced files:\n" + "\n".join(dict.fromkeys(assets))
+                    attempt["text_chars"] = len(text)
                     attempt["accepted"] = True
                     attempts.append(attempt)
                     return text, attempts
             attempt["accepted"] = False
             attempts.append(attempt)
     except Exception as exc:
-        attempts.append({"kind": "europepmc", "status": "error", "error_type": type(exc).__name__, "message": str(exc)[:500]})
+        attempts.append({"kind": "europepmc", "status": "error", "error_type": type(exc).__name__, "message": redact_message(exc)[:500]})
     return "", attempts
 
 
@@ -761,7 +1040,7 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
             try:
                 candidate, attempt = _html_text(paper, url)
             except Exception as exc:
-                candidate, attempt = "", {"kind": html_kind, "requested_url": url, "url": url, "accepted": False, "error_type": type(exc).__name__, "message": str(exc)[:500]}
+                candidate, attempt = "", {"kind": html_kind, "requested_url": url, "url": url, "accepted": False, "error_type": type(exc).__name__, "message": redact_message(exc)[:500]}
             html_attempts.append(attempt)
             identity_ok, identity_audit = _identity_validation(paper, candidate, attempt) if candidate else (False, {})
             attempt["identity_ok"] = identity_ok
@@ -779,7 +1058,10 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
         for item in group
         if isinstance(item, dict) and item.get("accepted") is True
     ), {})
-    identity_ok, identity_audit = _identity_validation(paper, text, accepted_attempt) if text else (False, {})
+    if text and text_kind == "pdf" and pdf_path:
+        identity_ok, identity_audit = _pdf_identity_validation(paper, text, pdf_path, accepted_attempt)
+    else:
+        identity_ok, identity_audit = _identity_validation(paper, text, accepted_attempt) if text else (False, {})
     full_text_available = bool(
         text
         and _body_ok(text, require_sections=text_kind != "pdf")
@@ -789,7 +1071,8 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
     if full_text_available:
         text_path = extracted / ("full_text.txt" if text_kind == "pdf" else f"full_text_{text_kind}.txt")
         write_text(text_path, text.rstrip() + "\n")
-    transient = _transient_acquisition(pdf_attempts, html_attempts, xml_attempts)
+    transient = _transient_acquisition(pdf_attempts, html_attempts, xml_attempts,
+                                      [(paper.get("metadata") or {}).get("publisher_pdf_links") or {}])
     return {
         "schema_version": channel_for_paper(paper).fulltext_schema,
         "channel": channel_for_paper(paper).id,
@@ -798,6 +1081,8 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
         "paper": paper,
         "status": "ready" if full_text_available else "temporarily_unavailable" if transient["retryable_after_cooldown"] else "unavailable",
         "full_text_available": full_text_available,
+        "availability_scope": "acquired_document" if full_text_available else "attempted_routes_only",
+        "failure_kind": "" if full_text_available else transient["failure_kind"],
         **({
             "retryable_after_cooldown": True,
             "cooldown_services": transient["cooldown_services"],
@@ -808,7 +1093,7 @@ def _acquire_with_bounded_requests(paper: dict[str, Any], work_dir: Path) -> dic
         "identity_audit": identity_audit if full_text_available else {},
         "text_path": str(text_path) if text_path else "",
         "pdf_path": str(pdf_path) if pdf_path and pdf_path.is_file() else "",
-        "attempts": {"pdf": pdf_attempts, "html": html_attempts, "xml": xml_attempts},
+        "attempts": redact_receipt({"pdf": pdf_attempts, "html": html_attempts, "xml": xml_attempts}),
         "completed_at": now_iso(),
     }
 
@@ -827,13 +1112,14 @@ def acquire(paper: dict[str, Any], work_dir: Path) -> dict[str, Any]:
         wall_budget = max(30.0, float(os.environ.get("RECOMMEND_PAPERS_FULLTEXT_REQUEST_WALL_BUDGET_SECONDS", "600") or 600))
     except ValueError:
         wall_budget = 600.0
-    with bounded_request_policy(max_attempts=5, max_wait_seconds=wait_budget, wall_timeout_seconds=wall_budget):
+    with bounded_request_policy(max_attempts=3, max_wait_seconds=wait_budget, wall_timeout_seconds=wall_budget):
         return _acquire_with_bounded_requests(paper, work_dir)
 
 
 def _transient_acquisition(*groups: list[dict[str, Any]]) -> dict[str, Any]:
     """Classify throttling/challenge failures without calling a paper absent."""
     services: set[str] = set()
+    challenged_services: set[str] = set()
     reasons: set[str] = set()
 
     def inspect(item: Any, inherited_openreview: bool = False) -> None:
@@ -864,13 +1150,19 @@ def _transient_acquisition(*groups: list[dict[str, Any]]) -> dict[str, Any]:
         if status_code == 429 or 429 in retry_codes or "rate" in reason and "limit" in reason:
             services.add(detected_service)
             reasons.add("http_429_rate_limited")
-        if status_code == 403 or reason in {"challenge_403", "http_403"} or "challenge" in reason:
+        if status_code in {408, 500, 502, 503, 504} or retry_codes & {408, 500, 502, 503, 504}:
             services.add(detected_service)
-            reasons.add("openreview_403_challenge" if is_openreview else "http_403_access_challenge")
+            reasons.add("transient_http_error")
+        challenge = "challenge" in reason or "challenge verification required" in message
+        if challenge:
+            challenged_services.add(detected_service)
+            reasons.add("openreview_403_challenge" if is_openreview else "http_access_challenge")
+        elif status_code == 403 or reason == "http_403":
+            reasons.add("http_403_access_refused")
         if reason in {"skipped_cooldown", "skipped_persisted_cooldown", "service_cooldown_active", "openreview_service_cooldown_active"} or clean(item.get("status")) == "skipped_persisted_cooldown":
             services.add(detected_service)
             reasons.add("service_cooldown_active")
-        if error_type and any(token in error_type for token in ("timeout", "connection", "network", "proxy")):
+        if error_type and any(token in error_type for token in ("timeout", "connection", "network", "proxy", "chunkedencoding", "incompleteread", "contentdecoding")):
             services.add(detected_service)
             reasons.add("transient_network_error")
         if error_type == "servicerequestdeferred" or "request deferred" in message or "cooldown" in message and "deferred" in message:
@@ -882,20 +1174,38 @@ def _transient_acquisition(*groups: list[dict[str, Any]]) -> dict[str, Any]:
 
     for group in groups:
         inspect(group)
-    services.discard("")
+    services.difference_update(challenged_services | {""})
+    retryable = bool(services)
+    failure_kind = ("verification_required" if challenged_services else "access_required" if "http_403_access_refused" in reasons
+                    else "transport_error" if retryable else "not_obtained")
     return {
-        "retryable_after_cooldown": bool(reasons),
+        # A permission/verification refusal is not repaired by waiting and
+        # repeating the same paper. Keep those gaps out of automatic requeue.
+        "retryable_after_cooldown": retryable,
         "cooldown_services": sorted(services),
         "reasons": sorted(reasons),
+        "failure_kind": failure_kind,
     }
 
 
 def cache_key(paper: dict[str, Any]) -> str:
     channel = channel_for_paper(paper)
-    return stable_hash({
+    identity = {
         "schema": channel.fulltext_schema,
         "identity": channel.fulltext_identity(paper),
-    })
+    }
+    if preferred := _preferred_pmc_version(paper):
+        identity["preferred_pmc_version"] = preferred
+    return stable_hash(identity)
+
+
+def _preferred_pmc_version(paper: dict[str, Any]) -> tuple | None:
+    versions = (paper.get("metadata") or {}).get("pmc_cloud", {}).get("versions", [])
+    candidates = [v for v in versions if v.get("pdf_url")]
+    if not candidates:
+        return None
+    preferred = min(candidates, key=lambda v: (bool(v.get("is_manuscript")), -int(v["version"])))
+    return (preferred.get("pmcid"), int(preferred["version"]), preferred.get("is_manuscript"))
 
 
 def _cache_channel(paper: dict[str, Any]) -> str:
@@ -949,7 +1259,14 @@ def _is_within(path: Path, root: Path) -> bool:
 
 def _cache_identity_matches(paper: dict[str, Any], cached_paper: dict[str, Any]) -> bool:
     channel = channel_for_paper(paper)
-    if channel.id != channel_for_paper(cached_paper).id:
+    try:
+        cached_channel = channel_for_paper(cached_paper)
+    except KeyError:
+        return False
+    if channel.id != cached_channel.id:
+        return False
+    preferred = _preferred_pmc_version(paper)
+    if preferred and preferred != _preferred_pmc_version(cached_paper):
         return False
     return channel.fulltext_cache_matches(paper, cached_paper)
 
@@ -988,11 +1305,14 @@ def _payload_files_valid(
         for item in group
         if isinstance(item, dict) and item.get("accepted") is True
     ), {}) if isinstance(payload.get("attempts"), dict) else {}
-    identity_ok, _identity_audit = _identity_validation(paper, text, accepted_attempt)
+    if accepted_attempt.get("kind") == "public_declared_pdf":
+        source_path = Path(clean((accepted_attempt.get("public_source") or {}).get("source_path"))).expanduser()
+        if not source_path.is_file() or not any(_is_within(source_path, root) for root in allowed_roots):
+            return False
     if not _body_ok(
         text,
         require_sections=clean(payload.get("text_kind")).lower() in {"html", "xml", "full_text_xml"},
-    ) or not identity_ok:
+    ):
         return False
     expected_text_hash = clean(payload.get("text_sha256"))
     if not expected_text_hash or _file_sha256(text_path) != expected_text_hash:
@@ -1008,22 +1328,19 @@ def _payload_files_valid(
             or _file_sha256(pdf_path) != expected_pdf_hash
         ):
             return False
-    return True
+        try:identity_ok,_=_pdf_identity_validation(paper,text,pdf_path,accepted_attempt)
+        except (ValueError,RuntimeError,OSError):return False
+    else:identity_ok,_=_identity_validation(paper,text,accepted_attempt)
+    return identity_ok
 
 
 def _cached_from_directory(paper: dict[str, Any], directory: Path) -> dict[str, Any] | None:
-    channel = channel_for_paper(paper)
     channel_root = FULLTEXT_CACHE_ROOT / _cache_channel(paper)
     if directory.resolve(strict=False).parent != channel_root.resolve(strict=False):
         return None
     manifest = directory / "acquisition.json"
     payload = read_json(manifest, {})
-    if not isinstance(payload, dict) or payload.get("schema_version") != channel.fulltext_schema or clean(payload.get("channel")) != channel.id or payload.get("full_text_available") is not True:
-        return None
-    cached_paper = payload.get("paper") if isinstance(payload.get("paper"), dict) else {}
-    if not _cache_identity_matches(paper, cached_paper):
-        return None
-    if not _payload_files_valid(paper, payload, allowed_roots=[directory]):
+    if not isinstance(payload, dict) or not _payload_files_valid(paper, payload, allowed_roots=[directory]):
         return None
     payload["cache_status"] = "hit"
     return payload
@@ -1145,11 +1462,37 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
     input_dir.mkdir(parents=True, exist_ok=True)
     update_run(run_dir, stage="fulltext_acquisition", counts={"requested": len(papers), "completed": 0, "ready": 0})
 
+    def current_view(result: dict[str, Any], paper: dict[str, Any]) -> dict[str, Any]:
+        """Refresh research metadata without rewriting the cached document's provenance."""
+        result = copy.deepcopy(result)
+        if isinstance(result.get("paper"), dict):
+            result.setdefault("document_paper", copy.deepcopy(result["paper"]))
+        result["paper"] = copy.deepcopy(paper)
+        return result
+
     def one(pair: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         index, paper = pair
         identity = paper_identity(paper)
         paper_dir = input_dir / f"{index:04d}"
         receipt_path = paper_dir / "acquisition.json"
+        resolver = channel_for_paper(paper).fulltext.resolve_paper
+        if resolver is not None:
+            try:
+                original=paper;paper = resolver(paper)
+                # A verified missing DOI enriches a title-based record. Keep its
+                # frozen run identity while the full-text cache uses the DOI.
+                old_ids=original.get('identifiers') or {};new_ids=paper.get('identifiers') or {}
+                conflict=any(new_ids.get(k) and new_ids[k]!=v for k,v in old_ids.items() if v)
+                enriched=bool(not old_ids.get('doi') and new_ids.get('doi') and channel_for_paper(original).id==channel_for_paper(paper).id
+                    and any(a.get('source')=='crossref_exact_identity' and a.get('accepted') is True and a.get('doi')==new_ids['doi']
+                            for a in paper.get('metadata',{}).get('indexed_enrichment',[])))
+                if conflict or (paper_identity(paper) != identity and not enriched):
+                    raise ValueError("Full-text source resolution changed the requested paper identity")
+            except Exception as exc:
+                result = {"index": index, "identity": identity, "paper": paper, "status": "error", "full_text_available": False,
+                          "error_type": type(exc).__name__, "message": redact_message(exc)[:500], "completed_at": now_iso()}
+                write_json(receipt_path, result)
+                return result
         prior = read_json(receipt_path, {})
         if (
             isinstance(prior, dict)
@@ -1162,12 +1505,16 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
                 ],
             )
         ):
+            prior = current_view(prior, paper)
             prior["index"] = index
+            prior["identity"] = identity
             prior["cache_status"] = "run_resume"
             return prior
         hit = cached(paper)
         if hit:
+            hit = current_view(hit, paper)
             hit["index"] = index
+            hit["identity"] = identity
             write_json(receipt_path, hit)
             return hit
         paper_dir.mkdir(parents=True, exist_ok=True)
@@ -1185,11 +1532,13 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
                 "status": "error",
                 "full_text_available": False,
                 "error_type": type(exc).__name__,
-                "message": str(exc)[:1000],
+                "message": redact_message(exc)[:1000],
                 "completed_at": now_iso(),
                 "cache_status": "miss",
             }
+        result = current_view(result, paper)
         result["index"] = index
+        result["identity"] = identity
         write_json(receipt_path, result)
         return result
 
@@ -1203,39 +1552,44 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
             update_run(run_dir, stage="fulltext_acquisition", counts={"requested": len(papers), "completed": len(results), "ready": ready})
     results.sort(key=lambda item: int(item["index"]))
 
-    # Match TASTE Reading's cooldown-expiry recovery: throttled/challenged
-    # papers are not permanent gaps.  Wait once for the shared service cooldown
-    # and retry them serially so the recovery itself cannot cause another burst.
+    # Recover transient requests once, starting with services already ready.
+    # One long service cooldown must not suppress unrelated recoverable papers.
     retryable = [item for item in results if item.get("full_text_available") is not True and item.get("retryable_after_cooldown") is True]
     recovery = {"eligible_count": len(retryable), "attempted_count": 0, "recovered_count": 0, "worker_count": 1, "waited_seconds": 0.0}
     if retryable:
         services = sorted({service for item in retryable for service in item.get("cooldown_services") or []})
-        remaining = max((cooldown_remaining(service) for service in services), default=0.0)
         try:
-            wait_cap = max(0.0, float(os.environ.get("RECOMMEND_PAPERS_COOLDOWN_REQUEUE_WAIT_CAP_SECONDS", "180") or 180))
+            wait_cap = max(0.0, float(os.environ.get("RECOMMEND_PAPERS_COOLDOWN_REQUEUE_WAIT_CAP_SECONDS", "30") or 30))
         except (TypeError, ValueError):
-            wait_cap = 180.0
-        recovery.update({"services": services, "cooldown_remaining_seconds": round(remaining, 3), "wait_cap_seconds": wait_cap})
-        if remaining <= wait_cap:
+            wait_cap = 30.0
+        recovery.update({"services": services, "wait_cap_seconds": wait_cap, "skipped_indices": []})
+        by_index = {int(item["index"]): item for item in results}
+        pending = list(retryable)
+        while pending:
+            remaining, index, initial = min(
+                (min((cooldown_remaining(s) for s in item.get("cooldown_services") or []), default=0.0), int(item["index"]), item)
+                for item in pending
+            )
+            if remaining > max(0, wait_cap - recovery["waited_seconds"]):
+                recovery["skipped_indices"] = [int(item["index"]) for item in pending]
+                recovery["skipped_reason"] = "remaining_cooldowns_exceed_shared_wait_budget"
+                break
             if remaining > 0:
-                time.sleep(remaining)
-                recovery["waited_seconds"] = round(remaining, 3)
-            by_index = {int(item["index"]): item for item in results}
-            for initial in retryable:
-                index = int(initial["index"])
+                pause = min(remaining, 60.0)
+                time.sleep(pause)
+                recovery["waited_seconds"] += pause
+                continue  # Another process can extend the cooldown while waiting.
+            pending.remove(initial)
+            # HTTP retries during this repair must not add a second long wait.
+            with bounded_request_policy(max_attempts=1, max_wait_seconds=5, wall_timeout_seconds=600):
                 retried = one((index, papers[index - 1]))
-                recovery["attempted_count"] += 1
-                retried["cooldown_requeue"] = {
-                    "attempted": True,
-                    "initial_status": initial.get("status"),
-                    "initial_reasons": initial.get("temporary_failure_reasons") or [],
-                }
-                if retried.get("full_text_available") is True:
-                    recovery["recovered_count"] += 1
-                by_index[index] = retried
-            results = [by_index[index] for index in sorted(by_index)]
-        else:
-            recovery["skipped_reason"] = "cooldown_exceeds_wait_cap"
+            recovery["attempted_count"] += 1
+            retried["cooldown_requeue"] = {"attempted": True, "initial_status": initial.get("status"), "initial_reasons": initial.get("temporary_failure_reasons") or []}
+            if retried.get("full_text_available") is True:
+                recovery["recovered_count"] += 1
+            by_index[index] = retried
+        recovery["waited_seconds"] = round(recovery["waited_seconds"], 3)
+        results = [by_index[index] for index in sorted(by_index)]
     ready = sum(item.get("full_text_available") is True for item in results)
     payload = {
         "schema_version": FULLTEXT_RESULTS_SCHEMA_VERSION,
@@ -1251,3 +1605,14 @@ def acquire_many(papers: list[dict[str, Any]], run_dir: Path, workers: int) -> d
         "completed_at": now_iso(),
     }
     return payload
+
+
+def _front_abstract_agreement(paper: dict[str, Any], text: str) -> tuple[int, float, float]:
+    """Compare the indexed abstract only against PDF front matter."""
+    parts=re.split(r"(?im)^\s*abstract\s*$",text,maxsplit=1)
+    front=re.split(r"(?im)^\s*(?:\d+\s+)?introduction\s*$",parts[1],maxsplit=1)[0][:12000] if len(parts)==2 else ""
+    def tokens(value):
+        value=re.sub(r"(?<=\w)-\s*\n\s*(?=\w)","",str(value or ""))
+        return set(re.findall(r"\b\w+\b",unicodedata.normalize("NFKC",value).casefold()))
+    expected=tokens(paper.get("abstract"));observed=tokens(front)
+    return len(expected),len(expected & observed)/max(1,len(expected)),len(expected & observed)/max(1,len(expected | observed))

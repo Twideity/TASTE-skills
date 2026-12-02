@@ -38,6 +38,27 @@ def _focused_plan(*, sources: list[dict], decisions: list[dict]) -> dict:
 
 
 class ClaudeCliDefaultsTests(unittest.TestCase):
+    def test_new_plans_default_to_direct_codex_without_no_claude_flags(self):
+        plan = _focused_plan(sources=[{"type": "arxiv", "start_date": "2026-07-01", "end_date": "2026-07-31", "categories": ["cs.AI"]}], decisions=[{"channel": "arxiv", "decision": "include", "reason": "Question source"}])
+        plan["workflow"].pop("reading_preference")
+        workflow = metadata.validate_plan(plan)["workflow"]
+        self.assertEqual(workflow["reading_preference"], "codex")
+        self.assertNotIn("user_disabled_claude", workflow)
+
+    def test_default_doctor_does_not_check_external_authentication(self):
+        with patch.object(cli, "claude_status") as authenticate:
+            result = cli.doctor()
+        self.assertEqual(result["reading_default"], "codex")
+        self.assertEqual(result["claude"]["status"], "not_checked")
+        authenticate.assert_not_called()
+
+    def test_direct_preparation_command_keeps_legacy_alias(self):
+        for name in ("prepare-codex-reads", "prepare-fast-read-batches"):
+            with self.subTest(command=name), patch.object(cli, "prepare_fast_batches", return_value={"status": "ready"}) as prepare:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main([name, "--run-dir", "/tmp/run"]), 0)
+                self.assertIsNone(prepare.call_args.kwargs["batch_count"])
+
     def _run_cli(self, *extra: str) -> dict:
         with tempfile.TemporaryDirectory() as temporary:
             output = io.StringIO()
@@ -62,10 +83,10 @@ class ClaudeCliDefaultsTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         return json.loads(output.getvalue())
 
-    def test_normal_codex_call_uses_360_second_timeout(self) -> None:
+    def test_normal_codex_call_uses_900_second_total_timeout(self) -> None:
         result = self._run_cli()
 
-        self.assertEqual(result["timeout_seconds"], 360)
+        self.assertEqual(result["timeout_seconds"], 900)
 
     def test_explicit_timeout_override_remains_supported(self) -> None:
         result = self._run_cli("--timeout", "120")

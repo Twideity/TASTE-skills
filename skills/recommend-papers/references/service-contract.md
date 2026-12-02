@@ -1,200 +1,131 @@
-# Normal recommendation service contract
+# Managed recommendation runs
 
-## Contents
-
-- [Boundaries](#boundaries)
-- [Start or resume a run](#start-or-resume-a-run)
-- [Plan](#plan)
-- [Metadata](#metadata)
-- [Metadata scoring and shortlist](#metadata-scoring-and-shortlist)
-- [Full text](#full-text)
-- [Reading](#reading)
-- [Final ranking and completion](#final-ranking-and-completion)
-- [Evidence discipline](#evidence-discipline)
-
-## Boundaries
-
-Use the backend only for normal paper discovery, metadata acquisition, shortlisting, full-text acquisition, reading, ranking, and run completion. The backend owns network behavior, channel parsing, validation, caching, and resumable state. Codex owns the research plan, title-and-abstract scores, evidence cards, synthesis, and the user-facing answer.
-
-Resolve `SERVICE` as `scripts/paper_service.py` relative to the installed `SKILL.md`. Resolve the command prefix once from `installation.json` in the skill work directory: `%LOCALAPPDATA%/TASTE/recommend-papers` on Windows, `~/Library/Application Support/TASTE/recommend-papers` on macOS, or `${XDG_DATA_HOME:-$HOME/.local/share}/taste/recommend-papers` on other systems. Use its exact `python` path, which belongs to the installer-created `taste` environment or its first available sequential suffix. The entry point performs the same handoff when invoked with another Python. Keep the prefix fixed, and use only backend-returned paths below this work directory. Do not guess or create an environment, install dependencies, migrate caches, or write inside the skill during a run. If the recorded runtime is missing or incomplete, tell the user to rerun the repository root `install.py` and stop. Start with:
-
-```text
-<python-prefix> <service> doctor
-```
-
-Continue only when the receipt reports `status: ok`, `python_version_supported: true`, and `standalone: true`. If it fails, report the diagnostic and stop.
-
-Use only paths returned by the backend. Write only the current run's `plan.json`, metadata score input, three-Codex fallback results when selected, evidence cards, and recommendation synthesis. Do not write inside the skill or another Git repository.
+Use a managed run when you want a reproducible inventory, acquisition results or reusable reading notes. For ordinary searches and direct reading, see the [research commands](research-modes.md).
 
 ## Start or resume a run
 
-Create a run with:
+Run the commands below through the installed `scripts/paper_service.py`, for example `python3 <skill-dir>/scripts/paper_service.py init-run`. The entry point selects the interpreter recorded by the installer. Use `doctor` to diagnose the runtime and `doctor --check-claude` for optional reader authentication. If the managed runtime is missing, run the `setup_command` printed in the error. It invokes the `install.py` included in the skill folder.
 
-```text
-<python-prefix> <service> init-run [--mode MODE] [--question QUESTION] [--parent-run-dir COMPLETED_RUN]
-```
-
-Use `inspect --run-dir <run-dir>` to inspect an existing run. It returns `status: stale` with a non-success exit when current channel validators reject any conference cache or arXiv/bioRxiv partition. Continue only an active same-scope run whose `reuse_audit.reusable` is true and whose source receipts satisfy the current channel contracts. Never resume a `blocked`, `error`, or `temporarily_unresolved` run as a metadata source; create a new run and reacquire metadata when the audit is stale or a receipt lacks current channel-specific selection/exhaustion evidence. A `blocked` state produced by `validate-reads` is not metadata reuse and may receive exactly the one same-run repair defined under Reading. Use `--parent-run-dir` only for a completed run when a materially different question, corpus, date range, or ranking objective needs a child run.
-
-The normal workflow uses these artifacts:
-
-```text
-run.json
-continuation.json
-plan.json
-source_receipts/*.json
-metadata.json
-metadata_scores.raw.json
-metadata_scores.json
-shortlist.json
-full_text_results.json
-reading_mode.json
-reading_queue.json, claude_read_results.json, papers/<index>/read.md, papers/<index>/read_receipt.json, read_artifacts.json, and read.md (external-Claude branch)
-codex_fast_batches.json, codex_fast_batch_<1..3>.json, and codex_fast_batch_<1..3>_results.json (three-Codex branch)
-evidence_cards.jsonl
-evidence_cards.validated.json
-final_ranking.json
-recommendations.md
-```
+- `init-run [--mode MODE] [--question QUESTION] [--parent-run-dir COMPLETED_RUN]` returns the run directory. Keep managed inputs and outputs there. A completed run is immutable and can be the parent of a new run.
+- `runs --query TERM --limit 10` finds existing runs. `runs --read-paper ID` finds completed readings by identity or DOI.
+- `inspect --run-dir RUN` reports stage, files and metadata reuse. `not_acquired` means acquisition can start. Resume the same scope when the plan still matches and `reuse_audit.reusable` is true. With `usable_with_gaps`, continue from the verified sources and disclose the gaps. Reacquire stale metadata. For evidence outside the frozen plan, read the original directly or start a separate run.
 
 ## Plan
 
-Write `<run-dir>/plan.json` with:
-
-- `request_scope.user_specified_time`, `request_scope.user_specified_channels`, and concrete ISO `request_scope.as_of_date`;
-- `workflow.mode`, `workflow.research_question`, `workflow.rationale`, `workflow.stop_after`, and `workflow.reading_preference`;
-- optional positive `workflow.shortlist_target` and `workflow.final_target`;
-- `channel_decisions`, each with `channel`, `decision` (`include` or `exclude`), and `reason`; every selected source must have a matching registered include decision, and every registered include decision must have a source;
-- a non-empty `sources` array;
-- `cache_policy` (`reuse`, `refresh`, or `only`) and optional `metadata_cache_max_age_days`.
-
-Valid modes are `comprehensive`, `focused`, `incremental`, and `metadata_only`. Valid endpoints are `metadata`, `shortlist`, `fulltext`, `reading`, and `recommendation`. Valid reading preferences are `auto`, `external_claude`, and `codex_fast`. A non-comprehensive plan requires a concrete research question and rationale.
-
-Use registered source shapes:
+Write `RUN/plan.json`. This example selects one complete conference edition.
 
 ```json
-{"type":"venue","venue_id":"cvpr","years":[2025],"complete_catalog":true}
-{"type":"arxiv","start_date":"2025-01-01","end_date":"2025-06-30","categories":["cs.AI","cs.LG"]}
-{"type":"biorxiv","start_date":"2025-01-01","end_date":"2025-06-30"}
+{
+  "request_scope": {"user_specified_time": true, "user_specified_channels": true, "as_of_date": "2025-12-31"},
+  "workflow": {"mode": "focused", "research_question": "Which CVPR 2025 studies evaluate retrieval on unseen domains?", "rationale": "The question concerns this edition.", "stop_after": "reading"},
+  "channel_decisions": [{"channel": "cvpr", "decision": "include", "reason": "Requested edition"}],
+  "sources": [{"type": "venue", "venue_id": "cvpr", "years": [2025], "complete_catalog": true}]
+}
 ```
 
-Select conference IDs with `catalog [--query QUERY]`. A venue source requires exactly one year and `complete_catalog: true`; set `latest_usable_year: true` when the plan intentionally requests the channel's latest usable edition. Do not add limits, samples, topic queries, category filters, or track filters to venue acquisition. arXiv and bioRxiv require concrete inclusive dates and forbid result limits.
+Each selected channel requires a matching include decision and source. Use `catalog [--query TERM]` for conference IDs. Modes are `comprehensive`, `focused`, `incremental` and `metadata_only`. The endpoint can be `metadata`, `shortlist`, `fulltext`, `reading` or `recommendation`. The default is `metadata` in metadata-only mode and `reading` otherwise.
 
-When a comprehensive request specifies neither time nor channels, include the latest usable complete NeurIPS, ICLR, and ICML editions, one arXiv source covering the trailing six calendar months, and one to three justified topic-adaptive channels. Use the same six-month dates for adaptive non-conference sources. Otherwise use the narrower scope justified by the request.
+Put the original request, important comparisons or open questions in `workflow.original_request`, `user_requirements`, `subquestions`, `comparison_targets`, `open_questions` or `output_audience` as appropriate. Readers receive this context. Set `workflow.allow_partial_sources` to true when verified records may proceed despite source gaps. `cache_policy` accepts `reuse` (default), `refresh` and `only` (validated local caches only). `metadata_cache_max_age_days` adjusts the reuse window subject to channel limits.
 
-If the user explicitly disables Claude, set `reading_preference: codex_fast`, `user_disabled_claude: true`, and `reading_preference_scope` to `conversation` or `current_turn`. Use `conversation_reading_preference_locked: true` for a conversation-scoped choice. Use `claude_unavailable: true` only for known operational unavailability.
+| Source | Scope in `sources[]` |
+|---|---|
+| `venue` | One registered `venue_id`, one year in `years`, and `complete_catalog: true`. Apply topic or track selection after catalog acquisition. Set `latest_usable_year: true` only for a latest-edition request that allows fallback after authoritative absence. |
+| `openreview_submissions` | Exact official venue ID, one matching year, and `complete_catalog: true`. For selection, anonymity, status and revision handling, see [public submissions](submissions.md). |
+| `arxiv` | Inclusive `start_date` and `end_date`, with optional `categories` or a supported `query`. `date_field` is `submitted` or `updated`. Updated-date discovery can return older papers revised within the window. |
+| `biorxiv` | Inclusive `start_date` and `end_date`. |
+| `europepmc` | Boolean `query` and inclusive dates. `date_field` accepts `FIRST_PDATE` (publication), `FIRST_IDATE` (indexing) or `UPDATE_DATE` (updates). |
+| `journal` | Configured `journal` ID and inclusive dates. IDs include `nature`, `science`, `nature-communications`, `nature-machine-intelligence`, `nature-computational-science`, `nature-methods` and `nature-biotechnology`. |
 
 ## Metadata
 
-Run:
-
 ```text
-<python-prefix> <service> metadata --plan <run-dir>/plan.json --run-dir <run-dir>
+check-plan --plan RUN/plan.json
+metadata --plan RUN/plan.json --run-dir RUN
 ```
 
-Wait for the command's final exit and receipt. Inspect every selected source receipt. Require `status: complete`, complete abstracts and channel-declared fields, structured catalog or pagination exhaustion, requested/effective-year binding for conferences, and no unresolved transient failure. Retain a rare official record without an abstract only when the owning channel records structured exact-identity proof that both its official detail and full text publish none; this is not a transient or partial cache. Do not continue from partial coverage.
+`check-plan` validates without fetching. `metadata` freezes the validated plan and records whether each selected scope was exhausted in `metadata.json` and `source_receipts/`. For each source, report the scope actually obtained, snapshot date, missing fields and any access or pagination gaps. Merged records' `discovery_source_indices` point to their one-based source receipt entries. A current-day preprint snapshot is provisional. A missing indexed abstract leaves a candidate eligible for further inspection. [Channel coverage and cache rules](channel-contracts.md)
 
-Treat the normalized plan as frozen after metadata acquisition. If its scope or ranking objective changes, create a child run or rerun metadata with a new run instead of editing downstream artifacts against a stale plan.
-
-The backend may reuse as a completed source only a current-schema metadata cache that passes the same current channel validation. While acquisition is incomplete, it may retain identity-bound partial pages or paper checkpoints and later fetch only their missing fields; these checkpoints never count as completed source coverage, and a complete cache hit does not run supplementation. Older, malformed, or mismatched cache/checkpoint formats are misses and normal commands never upgrade or rewrite them. `reuse` permits valid fresh cache reuse and resumable supplementation, `refresh` fetches selected sources again while retaining valid checkpoints, and `only` forbids network access and therefore requires a complete validated cache.
+The backend shares request limits and server cooldowns across operations. When a source is blocked, use an independent permitted source or report the gap. The same host's cooldown also applies to manual retries. [HTTP policy](http-policy.md)
 
 ## Metadata scoring and shortlist
 
-Score every identity in `metadata.json` using `scoring-rubric.md`. Write `<run-dir>/metadata_scores.raw.json` with this shape:
+Use `select-papers --run-dir RUN --selection SELECTION.json` for question-driven selection. Copy identities from the inventory and record a reason for each decision. A `read` decision selects an original for acquisition. `defer` retains an open lead, `exclude` records a scope decision, and unlisted records remain unreviewed.
 
 ```json
-{
-  "scores": [{
-    "identity": "doi:10.x/example",
-    "metadata_score": 87,
-    "components": {
-      "topic_fit": 45,
-      "transferability_potential": 26,
-      "abstract_specificity": 16
-    },
-    "reason": "...",
-    "uncertainty": "..."
-  }]
-}
+{"selections":[{"identity":"doi:10.x/example","decision":"read","reason":"Tests retrieval on an unseen domain using the same training set."}]}
 ```
 
-Then run:
+For a numerical shortlist, supply one score per metadata identity to `shortlist --run-dir RUN --scores SCORES.json [--target N]`. The three component maxima are 50, 30 and 20. The declared score must equal their sum. The backend sorts by score, then identity. The plan's optional `workflow.shortlist_target` and the CLI target must agree when both are supplied. With neither specified, this command selects up to 100 papers. Reasoned selection has no such cap.
 
-```text
-<python-prefix> <service> shortlist --run-dir <run-dir> --scores <run-dir>/metadata_scores.raw.json [--target N]
+```json
+{"scores":[{"identity":"doi:10.x/example","metadata_score":87,"components":{"topic_fit":45,"transferability_potential":26,"abstract_specificity":16},"reason":"Evaluates the requested setting.","uncertainty":"The abstract omits training cost."}]}
 ```
-
-The backend requires complete identity coverage and correct component arithmetic, then deterministically selects the requested count.
 
 ## Full text
 
-Run:
+`fulltext --run-dir RUN [--workers N] [--candidates CANDIDATES.json]` uses the official locators and fallbacks allowed by each channel. It verifies identity, body content, version and file integrity before reusing a cached original. The result records the papers obtained and those still missing. Only items with `full_text_available: true` go to the managed reader.
 
-```text
-<python-prefix> <service> fulltext --run-dir <run-dir> [--workers N]
+For supported journal or index records, supply up to five public leads per shortlisted identity. The source page must identify the paper's DOI and link to the PDF, and the PDF must match the paper. Include a `version` only when the source page supports it.
+
+```json
+{"doi:10.x/example":[{"url":"https://publisher.example/paper.pdf","source_url":"https://publisher.example/article","doi":"10.x/example"}]}
 ```
 
-The backend first tries the owning channel's official locators, then only the fallback routes explicitly declared by that channel. Shared minimum-length/title/author checks are a baseline; HTML/XML additionally requires TASTE's paper-body signal, while a channel-validated PDF need not contain conventional section headings. The owning channel separately validates its channel-namespaced official candidate kind, host/path, available stable locators, versions, and structured fallback evidence before publishing a channel-namespaced cache entry. Reuse only current-schema entries that pass the same body, identity, path, and hash contracts; treat every older, malformed, or mismatched entry as a cache miss and never rewrite it during a normal command. Treat cooldown, challenge, and rate-limit outcomes as temporary gaps rather than permanent absence. PDF is preferred but not guaranteed to exist publicly. Use only items with `full_text_available: true` for reading and final evidence, and report every remaining gap.
+Use the landing page, DOI or repository to follow up missing originals, figures and supplements. Check the version actually inspected. For a PMC deposit, `pmc-files --pmcid PMC… --doi 10.… --labels` lists available files and their labels. Verify the checksum of a downloaded file before using it. [Original and attachment lookup](research-modes.md)
 
 ## Reading
 
-Use exactly one branch for all successfully acquired full texts.
+### Direct Codex reading
 
-### Default external-Claude branch
+`prepare-codex-reads --run-dir RUN [--batch-count N]` returns the originals, selection reasons, missing papers and result paths. The default is one group. `workflow.reading_preference` values `codex` (default), `auto` and `codex_fast` use this branch. The alias `prepare-fast-read-batches` and the existing batch filenames also work.
 
-Run:
-
-```text
-<python-prefix> <service> prepare-reads --run-dir <run-dir>
-<python-prefix> <service> claude-reads --run-dir <run-dir> --workers 16
-<python-prefix> <service> validate-reads --run-dir <run-dir>
-```
-
-The backend creates one self-contained prompt and one fresh read-only Claude process per paper. The process may read only that paper's run/cache directories and returns structured output; the backend writes the two fixed run artifacts, rebinds deterministic paths and hashes, validates them against the exact full text, and reuses only fingerprint-matching reads. The per-paper timeout defaults to 360 seconds. Normal Codex calls must omit `--timeout`; do not pass a lower value unless the user explicitly requests it. If validation fails, run `claude-reads --only-failed` once in the same run and validate again, even though the first validation marked the run `blocked`. Report any remaining failures and do not start a second repair.
-
-### Three-Codex fallback
-
-Use this branch only when the user explicitly disabled Claude, the plan records known Claude unavailability, or `claude-reads` returned `status: claude_unavailable`. Run `prepare-fast-read-batches --run-dir <run-dir>`, then start exactly three Codex subagents, one per returned manifest.
-
-Each subagent must read every assigned `full_text_path` completely and write exactly one JSON array to its manifest's `result_path`. Include one object per assigned paper:
+Read the necessary original pages, including decisive figures or appendices. Write a JSON array at each assigned `result_path`, with one entry per assigned paper. Copy the identity, title, path and input ID from the assignment.
 
 ```json
-{
-  "identity": "doi:10.x/example",
-  "batch_id": 1,
-  "title": "Exact paper title",
-  "full_text_path": "/exact/acquired/full_text.txt",
-  "summary": "...",
-  "decisive_evidence": ["..."],
-  "limitations": ["..."],
-  "borrowable_elements": ["..."],
-  "confidence": "high",
-  "match_score": 9.2,
-  "transferability_score": 8.7,
-  "final_score": 17.9
-}
+[{
+  "identity": "doi:10.x/example", "batch_id": 1, "reading_input_id": "<assigned ID>",
+  "title": "<paper title>", "full_text_path": "<acquired text path>",
+  "summary": "<answer to the question>",
+  "decisive_evidence": ["<table, figure or section and the comparison it supports>"],
+  "limitations": ["<what limits this result>"],
+  "borrowable_elements": ["<what transfers to this question>"],
+  "confidence": "<what was checked and what remains open>"
+}]
 ```
 
-Merge all three complete arrays into the evidence-card JSONL input. Do not create or emulate per-paper Claude artifacts in this branch.
+If the acquired bytes change, reacquire the original. If the question, source evidence or selection reason changes, recheck the affected entry. Preparing again keeps matching cards and preserves displaced results in `.prior.json` files.
+
+### Optional external-Claude reading
+
+Set `workflow.reading_preference` to `external_claude` when the user chooses this reader.
+
+```text
+prepare-reads --run-dir RUN
+claude-reads --run-dir RUN
+validate-reads --run-dir RUN
+```
+
+The service launches a read-only Claude CLI process per pending paper, respecting the configured provider and model. The default whole-paper timeout is 900 seconds and includes the CLI's request retries. `--timeout` and `--workers` adjust the call. A completed response produces `papers/<index>/read.md` and its receipt. Validation checks file integrity, paper identity and reading context. The reader self-reports inspected locations and coverage.
+
+Matching current notes can be reused. A changed question or publication status calls for a targeted update against the original. Verified legacy v5 notes and locally edited notes can inform this update. The existing local reading is preserved during preparation.
+
+Inspect `claude_read_results.json` on failure. For retryable paper-level failures use `claude-reads --run-dir RUN --only-failed`, then validate again. A timeout alone does not identify a provider failure. On recorded `claude_unavailable`, retain successful work and use the direct Codex branch. The saved trace records returned PDF page ranges, retries and whether a final response arrived. Usage and cost are client reports.
 
 ## Final ranking and completion
 
-Write one evidence-card JSON object per line for every successfully acquired full text. Use the fields shown above. In the external-Claude branch replace `batch_id` with the exact validated `read_path`. Ground every scientific statement in the exact acquired text or validated read, and make `final_score` equal `match_score + transferability_score`.
+To finish a planned intermediate stage, use `finish-stage --run-dir RUN --stage STAGE`. Deliver the synthesis in the conversation by default. Add `--report PATH` when the user wants a saved report.
 
-Run:
+For a managed ranked report (`workflow.stop_after: recommendation`), write one JSON object per line in `evidence_cards.jsonl` for every successfully acquired original. Use the reading fields above. External-Claude cards cite the exact validated `read_path` in place of the native batch and input IDs. Each card also includes the following ranking fields.
 
-```text
-<python-prefix> <service> finalize --run-dir <run-dir> --evidence-cards <evidence_cards.jsonl> [--target N]
+```json
+{"match_score":8,"transferability_score":7,"final_score":15,"recommendation_status":"recommend","quality_assessment":"<judgment grounded in the cited evidence>"}
 ```
 
-Use `final_ranking.json` to write `<run-dir>/recommendations.md`. Include the selected scope, channel/date coverage, reading mode, full-text and reading gaps, recommendation shortfall, ranked recommendations, decisive evidence, limitations, reusable ideas, and cross-paper synthesis. Then run:
+Both component scores range from 0 to 10 and must sum to `final_score`. Disposition is `recommend`, `watch` or `exclude`. Known retracted papers require `exclude`.
 
 ```text
-<python-prefix> <service> complete --run-dir <run-dir> --recommendations <run-dir>/recommendations.md
+finalize --run-dir RUN --evidence-cards RUN/evidence_cards.jsonl [--target N]
+complete --run-dir RUN --recommendations RUN/recommendations.md
 ```
 
-For an intentional intermediate endpoint, run `finish-stage --run-dir <run-dir> --stage <metadata|shortlist|fulltext|reading>` after its required artifact is complete.
-
-## Evidence discipline
-
-Treat metadata scoring as triage, not proof of methods or results. Preserve paper identity across fallbacks, distinguish authors' reported evidence from Codex inference, and record retraction, supersession, uncertainty, and missing evidence. Never claim completion while the run is active or a selected source lacks its completion proof. Never upload, push, or export artifacts unless the user separately asks.
+Between these commands, write the requested report from `final_ranking.json`, using each recommended paper's exact title and primary source link. Explain material coverage and evidence gaps. Only `recommend` papers enter the list, which can be empty. The CLI and `workflow.final_target` must agree when both are supplied. This ranking command defaults to 20 when neither is set. Completion checks the current reading evidence, identities and report.

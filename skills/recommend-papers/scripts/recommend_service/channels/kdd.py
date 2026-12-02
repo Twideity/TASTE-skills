@@ -10,7 +10,7 @@ from .fulltext_common import identity_validator
 from .registration import conference_channel
 from .runtime import AuthoritativeEmptyCatalog, IncompleteCatalogError, clean, set_track
 from .shared import explicit_pdf
-from .acm_shared import _save_acm_checkpoint, fetch_acm_venue, title_key
+from .acm_shared import resolve_acm_paper, _save_acm_checkpoint, fetch_acm_venue, title_key
 from ..http import get, receipt
 from ..storage import read_json
 ID="kdd"; SOURCE="ACM Digital Library"
@@ -340,9 +340,10 @@ def pdf_candidates(paper:dict[str,Any]):
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
-    metadata_schema=4,metadata_workers=1,pdf_workers=2,
+    metadata_schema=5,metadata_workers=1,pdf_workers=2,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
+    fulltext_resolver=resolve_acm_paper,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,

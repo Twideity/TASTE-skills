@@ -1,17 +1,15 @@
 from __future__ import annotations
 
 import re
-import xml.etree.ElementTree as ET
 from typing import Any
 
-from bs4 import BeautifulSoup
-
+from .anthology import fetch_collections
 from .base import CONFERENCE_METADATA_FIELDS
 from .fulltext_common import identity_validator
 from .registration import conference_channel
-from .runtime import AuthoritativeEmptyCatalog, abstract_is_real, checkpointed_details, clean, finish, set_track, worker_count
-from .shared import acl_pdf_abstract, explicit_pdf, values_blob
-from ..http import get, receipt
+from .runtime import clean
+from .shared import explicit_pdf, values_blob
+from ..http import get
 
 ID = "emnlp"
 SOURCE = "ACL Anthology"
@@ -35,9 +33,7 @@ FULLTEXT_IDENTITY_VALIDATOR = identity_validator(
 )
 
 
-def _volume_track(volume_id: str, *, findings: bool) -> str:
-    if findings:
-        return "Findings of EMNLP"
+def _volume_track(volume_id: str) -> str:
     token = clean(volume_id).lower()
     return {
         "main": "Main Conference",
@@ -48,78 +44,8 @@ def _volume_track(volume_id: str, *, findings: bool) -> str:
     }.get(token, clean(volume_id).replace("_", " ").title())
 
 
-def _detail(row: dict[str, Any]) -> None:
-    response = get(str(row["url"]), timeout=45)
-    response.raise_for_status()
-    soup = BeautifulSoup(response.text, "html.parser")
-    node = soup.select_one("#abstract, .card-body.acl-abstract, div.acl-abstract")
-    if node:
-        row["abstract"] = re.sub(r"^abstract\s*[:—-]?\s*", "", clean(node.get_text(" ", strip=True)), flags=re.I)
-    if not abstract_is_real(row.get("abstract")):
-        acl_pdf_abstract(row)
-    row.setdefault("metadata", {})["detail_receipt"] = receipt(response)
-
-
 def fetch_metadata(spec):
-    year = int(spec["years"][0])
-    requests = []
-    rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    discovered_count = 0
-    authoritative_absence_routes = 0
-    for source_url, wanted_volume in (
-        (f"https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml/{year}.emnlp.xml", ""),
-        (f"https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml/{year}.findings.xml", "emnlp"),
-    ):
-        response = get(source_url, timeout=90)
-        requests.append(receipt(response))
-        if response.status_code == 404:
-            authoritative_absence_routes += 1
-            continue
-        response.raise_for_status()
-        root = ET.fromstring(response.content)
-        matching_volumes = [
-            volume for volume in root.findall("volume")
-            if not wanted_volume or clean(volume.get("id")).lower() == wanted_volume
-        ]
-        if not matching_volumes or not any(volume.findall("paper") for volume in matching_volumes):
-            authoritative_absence_routes += 1
-            continue
-        for volume in matching_volumes:
-            is_findings=".findings.xml" in source_url
-            for node in volume.findall("paper"):
-                discovered_count += 1
-                title_node = node.find("title")
-                title = clean("".join(title_node.itertext()) if title_node is not None else "")
-                if not title:
-                    continue
-                anthology_id = clean(node.findtext("url")) or f"{year}.emnlp-{volume.get('id')}.{node.get('id')}"
-                paper_url = f"https://aclanthology.org/{anthology_id.strip('/')}/"
-                if paper_url in seen:
-                    continue
-                seen.add(paper_url)
-                authors = []
-                for author in node.findall("author"):
-                    parts = [clean("".join(part.itertext())) for key in ("first", "middle", "last") for part in author.findall(key) if clean("".join(part.itertext()))]
-                    if parts:
-                        authors.append(" ".join(parts))
-                abstract_node = node.find("abstract")
-                abstract = clean("".join(abstract_node.itertext()) if abstract_node is not None else "")
-                track=_volume_track(clean(volume.get("id")),findings=is_findings)
-                row={"title": title, "abstract": abstract, "authors": authors, "published": "", "year": year, "url": paper_url, "pdf_url": paper_url.rstrip("/") + ".pdf", "venue": "EMNLP", "categories":[track], "identifiers": {"doi": clean(node.findtext("doi")), "acl_anthology_id": anthology_id}, "metadata": {"official_xml": source_url,"anthology_volume":clean(volume.get("id"))}}
-                set_track(row,track,source="acl_anthology_collection")
-                rows.append(row)
-    if not rows and authoritative_absence_routes == 2:
-        raise AuthoritativeEmptyCatalog(f"ACL Anthology has no EMNLP or Findings volume for {year}")
-    missing = [row for row in rows if not abstract_is_real(row.get("abstract"))]
-    checkpointed_details(
-        spec,
-        missing,
-        adapter="acl_anthology",
-        enrich=_detail,
-        workers=worker_count(spec, 8),
-    )
-    return finish(spec, rows, adapter="acl_anthology", requests=requests, proof="official_acl_anthology_xml_exhausted_and_all_abstracts_present", discovered_count=discovered_count)
+    return fetch_collections(spec, ID, _volume_track, get)
 
 
 def pdf_candidates(paper: dict[str, Any]):

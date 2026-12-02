@@ -1,5 +1,6 @@
 from __future__ import annotations
 import re
+import requests
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from bs4 import BeautifulSoup
@@ -7,7 +8,7 @@ from .base import PRESENTATION_METADATA_FIELDS
 from .fulltext_common import identity_validator
 from .registration import conference_channel
 from .runtime import IncompleteCatalogError, abstract_is_real, catalog_response, checkpointed_details, clean, finish, response, set_presentation_type, set_track, worker_count
-from .shared import explicit_pdf, metadata_authors, metadata_pdf, official_pdf_abstract, values_blob
+from .shared import explicit_pdf, metadata_authors, official_pdf_abstract
 from ..http import receipt
 ID="icml"; SOURCE="ICML / PMLR / OpenReview"
 FULLTEXT_IDENTIFIERS=("doi","openreview_id")
@@ -15,7 +16,7 @@ FULLTEXT_HOSTS=("proceedings.mlr.press","pmlr.press","icml.cc","openreview.net",
 FULLTEXT_OFFICIAL_KINDS=("icml_official_pdf","icml_pmlr_pdf","icml_pmlr_raw_pdf")
 REQUIRED_METADATA_FIELDS=(*PRESENTATION_METADATA_FIELDS,)
 FULLTEXT_FALLBACK_ROUTES=("metadata_pdf","openalex_doi","unpaywall_doi","semantic_scholar_title","hal_title","arxiv_title","chatpaper_openreview","openreview_authenticated")
-FULLTEXT_IDENTITY_VALIDATOR=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
+_validate_identity=identity_validator(ID,identifiers=FULLTEXT_IDENTIFIERS,official_hosts=FULLTEXT_HOSTS,official_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,fallback_routes=FULLTEXT_FALLBACK_ROUTES)
 
 def _title_key(value):return re.sub(r"[^a-z0-9]+"," ",clean(value).lower()).strip()
 def _url_key(value):return urlparse(clean(value)).path.rstrip("/").lower()
@@ -72,6 +73,8 @@ def _official_events(year,list_url):
         event_type=clean(item.get("event_type") or item.get("eventtype")).lower()
         presentation="oral" if "oral" in event_type else "spotlight" if "spotlight" in event_type or "highlight" in event_type else ""
         if not presentation:continue
+        if re.fullmatch(rf"/virtual/{year}/workshop/[^/]+",_url_key(item.get("virtualsite_url"))):
+            continue
         matches=[str(value) for value in item.get("related_events_ids") or [] if str(value) in by_id]
         if not matches:
             candidates=by_title.get(_title_key(item.get("name"))) or []
@@ -103,6 +106,112 @@ def _marker(text,start,ends):
         body.append(line)
     return "\n".join(body)
 
+def is_presentation_asset(url):
+    parsed = urlparse(clean(url))
+    return (parsed.hostname in {"icml.cc", "www.icml.cc"}
+            and bool(re.search(r"^/media/(?:[^/]+/)*(?:slides?|posters?|posterpdfs|slidepdfs)(?:/|$)",
+                               unquote(parsed.path), re.I)))
+
+
+def validate_fulltext_identity(paper, text, attempt, baseline_ok):
+    if any(is_presentation_asset(attempt.get(key)) for key in ("requested_url", "url")):
+        return False, {"channel": ID, "accepted": False, "reason": "icml_presentation_asset"}
+    expected_note = (paper.get("identifiers") or {}).get("openreview_id")
+    if expected_note:
+        for key in ("requested_url", "url"):
+            parsed = urlparse(clean(attempt.get(key)))
+            if parsed.hostname == "openreview.net" and any(note != expected_note for note in parse_qs(parsed.query).get("id", [])):
+                return False, {"channel": ID, "accepted": False, "reason": "openreview_pdf_identity_mismatch"}
+    return _validate_identity(paper, text, attempt, baseline_ok)
+
+
+def _pmlr_record(url):
+    parsed = urlparse(clean(url))
+    if parsed.hostname == "proceedings.mlr.press":
+        return re.fullmatch(r"/(v\d+)/([A-Za-z0-9_.-]+)(?:\.html|/\2\.pdf)", parsed.path)
+    return None
+
+
+def _paper_pdf(url):
+    url = clean(url)
+    record = _pmlr_record(url)
+    if record:
+        volume, pid = record.groups()
+        return f"https://proceedings.mlr.press/{volume}/{pid}/{pid}.pdf"
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or is_presentation_asset(url):
+        return ""
+    if parsed.hostname == "openreview.net" and parsed.path in {"/forum", "/pdf"}:
+        ids = parse_qs(parsed.query).get("id", [])
+        if len(ids) == 1 and re.fullmatch(r"[A-Za-z0-9_-]+", ids[0]):
+            return f"https://openreview.net/pdf?id={ids[0]}"
+    if unquote(parsed.path).lower().endswith(".pdf"):
+        return parsed._replace(scheme="https").geturl() if parsed.hostname == "proceedings.mlr.press" else url
+    return ""
+
+
+def clean_paper_links(paper):
+    """Repair legacy ICML records in memory while retaining the presentation URL."""
+    metadata = paper.get("metadata") or {}
+    locations = [paper.get("pdf_url"), metadata.get("pdf_url"), metadata.get("official_paper_pdf_url")]
+    assets = [url for url in locations if is_presentation_asset(url)]
+    if not assets:
+        current = clean(paper.get("pdf_url"))
+        if current and _pmlr_record(current) and urlparse(current).path.endswith(".html"):
+            return {**paper, "pdf_url": _paper_pdf(current)}
+        return paper
+    metadata = dict(metadata)
+    metadata["presentation_asset_urls"] = list(dict.fromkeys([*(metadata.get("presentation_asset_urls") or []), *assets]))
+    for key in ("pdf_url", "official_paper_pdf_url"):
+        if is_presentation_asset(metadata.get(key)):
+            metadata[key] = ""
+    replacement = next((pdf for url in locations if (pdf := _paper_pdf(url))), "")
+    paper_url = metadata.get("official_paper_url")
+    if not replacement and paper_url:
+        replacement = _paper_pdf(paper_url)
+    note_id = (paper.get("identifiers") or {}).get("openreview_id")
+    if not replacement and note_id and re.fullmatch(r"[A-Za-z0-9_-]+", note_id):
+        replacement = f"https://openreview.net/pdf?id={note_id}"
+    return {**paper, "pdf_url": replacement, "metadata": metadata}
+
+
+def _detail_pdf(soup, base):
+    meta = soup.find("meta", attrs={"name": "citation_pdf_url"})
+    if meta and meta.get("content"):
+        pdf = _paper_pdf(urljoin(base, meta["content"]))
+        if pdf:
+            return pdf
+    for a in soup.find_all("a", href=True):
+        labels = {clean(label).casefold() for label in (a.get("title"), a.get_text(" ", strip=True))}
+        if labels & {"slide", "slides", "poster"} or not labels & {"pdf", "paper", "paper pdf", "download pdf"}:
+            continue
+        pdf = _paper_pdf(urljoin(base, a["href"]))
+        if pdf:
+            return pdf
+    return ""
+
+
+def resolve_paper(paper):
+    row = clean_paper_links(paper)
+    if row.get("pdf_url") or not (row.get("metadata") or {}).get("presentation_asset_urls"):
+        return row
+    # Old catalogues sometimes saved only the slides. Revisit the selected
+    # official event, which may list a separate paper PDF after the slides.
+    url = clean(row.get("url"))
+    parsed = urlparse(url)
+    if parsed.hostname != "icml.cc" or not re.fullmatch(rf"/virtual/{row.get('year')}/(?:poster|paper|oral|spotlight)/[0-9]+/?", parsed.path):
+        return row
+    try:
+        r = response(url, timeout=20)
+    except (requests.RequestException, RuntimeError):
+        return row
+    if urlparse(r.url).hostname == parsed.hostname and _url_key(r.url) == _url_key(url):
+        pdf = _detail_pdf(BeautifulSoup(r.text, "html.parser"), r.url)
+        if pdf:
+            return {**row, "pdf_url": pdf}
+    return row
+
+
 def _detail(row):
     r=response(row["url"],timeout=30); s=BeautifulSoup(r.text,"html.parser"); text=s.get_text("\n",strip=True)
     meta=s.find("meta",attrs={"name":"citation_abstract"})
@@ -112,7 +221,9 @@ def _detail(row):
         ["Lay Summary", "Video", "Poster", "Chat", "BibTeX"],
     )
     row["authors"]=metadata_authors(s)
-    row["pdf_url"]=metadata_pdf(s,r.url) or row.get("pdf_url","")
+    row.update(clean_paper_links(row))
+    row["pdf_url"] = (_detail_pdf(s, r.url) or _paper_pdf(row.get("pdf_url"))
+                      or _paper_pdf((row.get("metadata") or {}).get("official_paper_url")))
     if not abstract_is_real(row.get("abstract")): official_pdf_abstract(row,source="official_icml_pdf")
     row.setdefault("metadata",{})["detail_receipt"]=receipt(r)
 
@@ -153,6 +264,7 @@ def fetch_metadata(spec):
             f"events={len(poster_events)}, matched={len(matched_event_ids)}, examples={missing[:5]}"
         )
     checkpointed_details(spec,rows,adapter="icml_official_virtual",enrich=_detail,workers=worker_count(spec,16))
+    rows = [clean_paper_links(row) for row in rows]
     result,details=finish(spec,rows,adapter="icml_official_virtual",requests=[receipt(r),events_receipt],proof="official_icml_virtual_index_and_event_catalog_exhausted_and_all_details_enriched",discovered_count=len(rows))
     if duplicate_aliases:
         details["official_duplicate_virtual_aliases"]=duplicate_aliases
@@ -160,15 +272,19 @@ def fetch_metadata(spec):
     return result,details
 
 def pdf_candidates(paper:dict[str,Any]):
+    paper = clean_paper_links(paper)
     rows=explicit_pdf(paper,"icml_official_pdf",SOURCE)
-    for volume,pid in re.findall(r"proceedings\.mlr\.press/(v\d+)/([A-Za-z0-9_.-]+)\.html",values_blob(paper)):
+    metadata = paper.get("metadata") or {}
+    locations = [paper.get("url"), paper.get("pdf_url"), metadata.get("official_paper_url"),
+                 metadata.get("official_paper_pdf_url"), metadata.get("pdf_url"), metadata.get("url")]
+    for volume, pid in dict.fromkeys(match.groups() for url in locations if (match := _pmlr_record(url))):
         rows.extend([{"url":f"https://proceedings.mlr.press/{volume}/{pid}/{pid}.pdf","kind":"icml_pmlr_pdf","official_source":SOURCE},{"url":f"https://raw.githubusercontent.com/mlresearch/{volume}/main/assets/{pid}/{pid}.pdf","kind":"icml_pmlr_raw_pdf","official_source":SOURCE}])
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
     metadata_schema=4,metadata_workers=16,pdf_workers=4,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
-    fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
+    fulltext_identity_validator=validate_fulltext_identity,fulltext_resolver=resolve_paper,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,

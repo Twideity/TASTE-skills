@@ -13,8 +13,8 @@ from ..defaults import CACHE_POLICY, METADATA_CACHE_MAX_AGE_DAYS
 
 ID = "biorxiv"
 SOURCE = "bioRxiv"
-METADATA_SCHEMA = 3
-FULLTEXT_SCHEMA = 4
+METADATA_SCHEMA = 4
+FULLTEXT_SCHEMA = 5
 REQUIRED_METADATA_FIELDS = (
     "title", "abstract", "authors", "published", "year", "venue", "url", "pdf_url",
     "identifiers.doi", "identifiers.biorxiv_version",
@@ -35,7 +35,7 @@ def fetch_metadata(spec: dict[str, Any]):
     return fetch_biorxiv_cached(
         spec,
         policy=clean(spec.get("_cache_policy") or CACHE_POLICY),
-        max_age_days=float(spec.get("_metadata_cache_max_age_days") or METADATA_CACHE_MAX_AGE_DAYS),
+        max_age_days=float(spec.get("_metadata_cache_max_age_days", METADATA_CACHE_MAX_AGE_DAYS)),
     )
 
 
@@ -83,7 +83,7 @@ def validate_fulltext_identity(
         re.escape(f"/content/{expected}") + r"(?:[./]|$)",
         re.IGNORECASE,
     )
-    for name in ("requested_url", "url"):
+    for name in (("url",) if clean(attempt.get("url")) else ("requested_url",)):
         parsed = urlparse(unquote(clean(attempt.get(name))))
         host = parsed.netloc.lower()
         if host != "biorxiv.org" and not host.endswith(".biorxiv.org"):

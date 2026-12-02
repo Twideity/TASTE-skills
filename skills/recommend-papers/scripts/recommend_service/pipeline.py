@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -7,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from .defaults import CACHE_POLICY, DEFAULT_FINAL_TARGET, DEFAULT_SHORTLIST_TARGET, METADATA_CACHE_MAX_AGE_DAYS
+from .defaults import CACHE_POLICY, DEFAULT_FINAL_TARGET, DEFAULT_SHORTLIST_TARGET, METADATA_CACHE_MAX_AGE_DAYS, DEFAULT_READING_PREFERENCE, NATIVE_READING_PREFERENCES
 from .fulltext import acquire_many
 from .metadata import clean, deduplicate, fetch_source, paper_identity, validate_plan
 from .channels.runtime import (
@@ -16,7 +17,10 @@ from .channels.runtime import (
     abstract_is_available_or_verified,
     abstract_unavailable_verified,
 )
-from .reading_artifacts import READ_CONTRACT_VERSION
+from .reading_artifacts import (
+    READ_CONTRACT_VERSION, _aggregate, _fingerprints, _fulltext_items,
+    _research_context, _source_evidence, _normalized_title, fulltext_coverage, validate_reads,
+)
 from .storage import now_iso, read_json, require_run, run_lock, stable_hash, update_run, write_json, write_text
 
 
@@ -56,6 +60,97 @@ def _require_plan_unchanged(directory: Path, plan: dict[str, Any] | None = None)
     return current
 
 
+def _require_usable_metadata(metadata: dict[str, Any], plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Allow independent, identified records to progress without claiming full coverage."""
+    if metadata.get("status") == "complete":
+        return []
+    gaps = [row for row in metadata.get("source_receipts") or []
+            if row.get("status") not in {"complete", "authoritative_empty"}]
+    if (metadata.get("status") == "complete_with_gaps"
+            and (plan.get("workflow") or {}).get("allow_partial_sources") is True
+            and metadata.get("papers")):
+        return gaps or [{"status": "unresolved", "message": "Inspect metadata warnings"}]
+    raise ValueError("metadata coverage is incomplete; repair sources or explicitly plan allow_partial_sources with disclosed gaps")
+
+
+def _paper_lookup(
+    papers: list[dict[str, Any]], identity_of=paper_identity
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for paper in papers:
+        groups.setdefault(identity_of(paper), []).append(paper)
+    conflicts = {key: [{"title": row.get("title"), "identifiers": row.get("identifiers"),
+                       "url": row.get("url")} for row in rows]
+                 for key, rows in groups.items() if len(rows) > 1}
+    return {key: rows[0] for key, rows in groups.items() if len(rows) == 1}, conflicts
+
+
+def reasoned_decisions(papers, selection_paths, *, identity_of=paper_identity):
+    """Validate decisions against one inventory, including duplicates across batches."""
+    by_identity, identity_conflicts = _paper_lookup(papers, identity_of)
+    decisions: dict[str, dict[str, Any]] = {}
+    for path in selection_paths:
+        if path.suffix.lower() == ".jsonl":
+            with path.expanduser().open(encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+        else:
+            payload = read_json(path, None)
+            rows = payload.get("selections") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f"{path}: selection must contain a nonempty selections list")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}: each selection must be an object")
+            identity = clean(row.get("identity"))
+            decision = clean(row.get("decision"))
+            if identity in identity_conflicts:
+                raise ValueError(f"{path}: selection identity is ambiguous; resolve conflicting source records: {identity}")
+            if identity not in by_identity:
+                raise ValueError(f"{path}: selection has unknown identity: {identity}")
+            reason = row.get("reason")
+            if decision not in {"read", "defer", "exclude"} or not isinstance(reason, str) or not clean(reason):
+                raise ValueError(f"{path}: selection requires decision=read/defer/exclude and a specific reason")
+            previous = decisions.get(identity)
+            if "resolves" in row:
+                if not previous or row["resolves"] != previous["decision"] or decision == "defer":
+                    raise ValueError(f"{path}: resolving {identity} requires the recorded prior decision and a new read or exclude judgment")
+                if decision == previous["decision"] and clean(reason) == clean(previous["reason"]):
+                    raise ValueError(f"{path}: unchanged decision and reason for {identity}")
+            elif previous:
+                raise ValueError(f"{path}: duplicate identity {identity} (already {previous['decision']}, supplied {decision})")
+            decisions[identity] = {**row, "identity": identity, "decision": decision}
+    return decisions, by_identity, identity_conflicts
+
+
+def select_papers(run_dir: Path, selection_path: Path) -> dict[str, Any]:
+    """Question-driven screening, without inventing numerical relevance scores."""
+    directory = require_run(run_dir)
+    plan = _require_stage_allowed(directory, "shortlist")
+    _require_plan_unchanged(directory, plan)
+    metadata = read_json(directory / "metadata.json", {})
+    gaps = _require_usable_metadata(metadata, plan)
+    papers = metadata.get("papers") or []
+    decisions, by_identity, identity_conflicts = reasoned_decisions(papers, [selection_path])
+    selected = [{**by_identity[key], "selection_reason": clean(row["reason"])}
+                for key, row in decisions.items() if row["decision"] == "read"]
+    if not selected:
+        raise ValueError("selection contains no papers to read")
+    result = {
+        "schema_version": 1, "run_id": directory.name,
+        "selection_mode": "reasoned", "actual_count": len(selected),
+        "papers": selected, "decisions": list(decisions.values()),
+        "unreviewed_identities": sorted(set(by_identity) - set(decisions)),
+        "unresolved_identity_conflicts": identity_conflicts,
+        "source_gaps": gaps, "metadata_fingerprint": metadata.get("metadata_fingerprint"),
+        "generated_at": now_iso(),
+    }
+    write_json(directory / "shortlist.json", result)
+    update_run(directory, stage="shortlist_ready", counts={"metadata_papers": len(papers),
+               "metadata_screened": len(decisions), "shortlist_actual": len(selected)},
+               warnings=["Selected evidence has unresolved source coverage; see shortlist.source_gaps"] if gaps else [])
+    return result
+
+
 def run_metadata(plan_path: Path, run_dir: Path | None = None) -> dict[str, Any]:
     if run_dir is None:
         raise ValueError("metadata requires an explicit initialized run-dir")
@@ -89,6 +184,15 @@ def _metadata_coverage_notices(receipts: list[dict[str, Any]]) -> list[dict[str,
     notices: list[dict[str, Any]] = []
     for receipt in receipts:
         source = receipt.get("source") if isinstance(receipt.get("source"), dict) else {}
+        details = (receipt.get("cache") or {}).get("details") or {}
+        if details.get("coverage_scope") in {"snapshot", "query_snapshot"}:
+            notices.append({
+                "severity": "notice", "kind": "point_in_time_coverage",
+                "source_index": receipt.get("index"),
+                "snapshot_as_of": details.get("snapshot_as_of"),
+                "scope": details.get("coverage_scope"),
+                "provisional_days": details.get("provisional_days", []),
+            })
         effective_source = (
             receipt.get("effective_source")
             if isinstance(receipt.get("effective_source"), dict)
@@ -213,7 +317,9 @@ def _run_metadata_locked(plan_path: Path, directory: Path) -> dict[str, Any]:
             raw_count = sum(len(items) for items in papers_by_index.values())
             update_run(directory, stage="metadata_crawl", counts={"sources": len(sources), "completed_sources": completed_sources, "raw_papers": raw_count, "metadata_source_workers": source_workers}, warnings=warnings)
     receipts = [receipts_by_index[index] for index in range(1, len(sources) + 1)]
-    all_rows = [paper for index in range(1, len(sources) + 1) for paper in papers_by_index.get(index, [])]
+    # Query provenance is run-local; never attach it to shared source caches.
+    all_rows = [{**paper, "discovery_source_indices": [index]}
+                for index in range(1, len(sources) + 1) for paper in papers_by_index.get(index, [])]
     papers = deduplicate(all_rows)
     coverage_notices = _metadata_coverage_notices(receipts)
     all_sources_resolved = all(
@@ -274,9 +380,10 @@ def build_shortlist(run_dir: Path, scores_path: Path, target: int | None) -> dic
     papers = metadata.get("papers") if isinstance(metadata, dict) else None
     if not isinstance(papers, list) or not papers:
         raise ValueError("metadata.json is missing or empty")
-    if metadata.get("status") is not None and metadata.get("status") != "complete":
-        raise ValueError("metadata coverage is incomplete; repair all source receipts before scoring")
-    by_identity = {paper_identity(item): item for item in papers if isinstance(item, dict)}
+    source_gaps = _require_usable_metadata(metadata, plan)
+    by_identity, conflicts = _paper_lookup([item for item in papers if isinstance(item, dict)])
+    if conflicts:
+        raise ValueError("metadata contains ambiguous identities; resolve conflicts before numeric ranking")
     rows = _score_rows(read_json(scores_path, None))
     scored: dict[str, dict[str, Any]] = {}
     for index, row in enumerate(rows):
@@ -317,6 +424,7 @@ def build_shortlist(run_dir: Path, scores_path: Path, target: int | None) -> dic
         "actual_count": len(shortlist_papers),
         "shortfall": max(0, target_count - len(shortlist_papers)),
         "papers": shortlist_papers,
+        "source_gaps": source_gaps,
         "metadata_fingerprint": metadata.get("metadata_fingerprint"),
         "generated_at": now_iso(),
     }
@@ -421,13 +529,13 @@ def _archive_fulltext_round(
     return archive_path, invocation_index, _fulltext_round_incident(result, shortlist, archive_path, invocation_index)
 
 
-def run_fulltext(run_dir: Path, workers: int) -> dict[str, Any]:
+def run_fulltext(run_dir: Path, workers: int, candidates_path: Path | None = None) -> dict[str, Any]:
     directory = require_run(run_dir)
     with run_lock(directory, "fulltext"):
-        return _run_fulltext_locked(directory, workers)
+        return _run_fulltext_locked(directory, workers, candidates_path)
 
 
-def _run_fulltext_locked(directory: Path, workers: int) -> dict[str, Any]:
+def _run_fulltext_locked(directory: Path, workers: int, candidates_path: Path | None = None) -> dict[str, Any]:
     plan = _require_stage_allowed(directory, "fulltext")
     _require_plan_unchanged(directory, plan)
     shortlist = read_json(directory / "shortlist.json", {})
@@ -435,11 +543,22 @@ def _run_fulltext_locked(directory: Path, workers: int) -> dict[str, Any]:
     if not isinstance(papers, list) or not papers:
         raise ValueError("shortlist.json is missing or empty")
     metadata = read_json(directory / "metadata.json", {})
-    if metadata.get("status") != "complete":
-        raise ValueError("metadata coverage is incomplete; full-text acquisition requires complete formal metadata")
+    source_gaps = _require_usable_metadata(metadata, plan)
     if shortlist.get("metadata_fingerprint") != metadata.get("metadata_fingerprint"):
         raise ValueError("shortlist.json is stale because metadata changed; rerun scoring and shortlist")
+    if candidates_path is not None:
+        candidates = read_json(candidates_path, None)
+        known = {paper_identity(paper) for paper in papers}
+        if not isinstance(candidates, dict) or set(candidates) - known:
+            raise ValueError("public candidates must map only shortlisted paper identities to candidate lists")
+        for identity, entries in candidates.items():
+            if not isinstance(entries, list) or len(entries) > 5 or any(not isinstance(entry, dict) for entry in entries):
+                raise ValueError(f"public candidates for {identity} must be a list of at most five objects")
+        papers = [{**paper, "metadata": {**(paper.get("metadata") or {}),
+                   "public_fulltext_candidates": candidates.get(paper_identity(paper), [])}}
+                  for paper in papers]
     result = acquire_many(papers, directory, workers)
+    result["source_gaps"] = source_gaps
     result["metadata_fingerprint"] = metadata.get("metadata_fingerprint")
     result["shortlist_fingerprint"] = stable_hash(shortlist)
     archive_path, invocation_index, incident = _archive_fulltext_round(directory, result, shortlist)
@@ -459,7 +578,8 @@ def _run_fulltext_locked(directory: Path, workers: int) -> dict[str, Any]:
             "full_text_ready": ready,
             "fulltext_history_entries": invocation_index + 1,
         },
-        warnings=[] if ready == requested else [f"Full text unavailable for {requested - ready} papers"],
+        warnings=([f"Full text not obtained for {requested - ready} papers"] if ready != requested else [])
+                 + (["Some discovery sources remain incomplete; do not claim exhaustive coverage"] if source_gaps else []),
         incidents=[incident],
     )
     return result
@@ -483,29 +603,90 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
 def _fast_card_valid(card: dict[str, Any], expected: dict[str, Any], batch_id: int) -> bool:
     if clean(card.get("identity")) != clean(expected.get("identity")) or int(card.get("batch_id") or 0) != batch_id:
         return False
+    if expected.get("reading_input_id") and card.get("reading_input_id") != expected["reading_input_id"]:
+        return False
+    if not _normalized_title(card.get("title")) or _normalized_title(card.get("title")) != _normalized_title(expected.get("title")):
+        return False
     cited = Path(clean(card.get("full_text_path"))).expanduser()
     wanted = Path(clean(expected.get("full_text_path"))).expanduser()
     if not cited.is_file() or cited.resolve() != wanted.resolve():
         return False
-    try:
-        match = _number(card.get("match_score"), label="match_score", maximum=10)
-        transfer = _number(card.get("transferability_score"), label="transferability_score", maximum=10)
-        total = _number(card.get("final_score"), label="final_score", maximum=20)
-    except ValueError:
+    if expected.get("full_text_sha256") and hashlib.sha256(cited.read_bytes()).hexdigest() != expected["full_text_sha256"]:
         return False
-    if abs(round(match + transfer, 4) - total) > 0.01:
-        return False
+    if clean(expected.get("local_pdf_path")):
+        pdf = Path(clean(expected["local_pdf_path"])).expanduser()
+        if not pdf.is_file() or hashlib.sha256(pdf.read_bytes()).hexdigest() != expected.get("pdf_sha256"):
+            return False
+    # Reading alone does not require a numerical recommendation score.
+    if any(key in card for key in ("match_score", "transferability_score", "final_score")):
+        try:
+            match = _number(card.get("match_score"), label="match_score", maximum=10)
+            transfer = _number(card.get("transferability_score"), label="transferability_score", maximum=10)
+            total = _number(card.get("final_score"), label="final_score", maximum=20)
+        except ValueError:
+            return False
+        if abs(round(match + transfer, 4) - total) > 0.01:
+            return False
     return all(card.get(key) for key in ("title", "summary", "decisive_evidence", "limitations", "borrowable_elements", "confidence"))
 
 
 def _fast_reading_authorized(directory: Path, plan: dict[str, Any]) -> bool:
     workflow = plan.get("workflow") if isinstance(plan.get("workflow"), dict) else {}
-    planned = (
-        clean(workflow.get("reading_preference")).lower() == "codex_fast"
-        and (workflow.get("user_disabled_claude") is True or workflow.get("claude_unavailable") is True)
-    )
+    planned = clean(workflow.get("reading_preference") or DEFAULT_READING_PREFERENCE).lower() in NATIVE_READING_PREFERENCES
     observed = read_json(directory / "claude_read_results.json", {}).get("status") == "claude_unavailable"
     return planned or observed
+
+
+def _current_reads(directory: Path) -> dict[str, Any]:
+    recorded = read_json(directory / "read_artifacts.json", {})
+    if (read_json(directory / "reading_mode.json", {}).get("mode") != "external_claude_per_paper"
+            or recorded.get("status") != "complete" or recorded.get("read_contract_version") != READ_CONTRACT_VERSION
+            or recorded.get("fulltext_results_fingerprint") != stable_hash(read_json(directory / "full_text_results.json", {}))):
+        raise ValueError("External reader mode requires current validated single-paper reads")
+    current = validate_reads(directory, persist=False)
+    if current.get("status") != "complete":
+        raise ValueError("Single-paper reads changed or are incomplete; rerun validate-reads")
+    recorded_ids = [clean(item.get("identity")) for item in recorded.get("items") or [] if isinstance(item, dict)]
+    if len(recorded_ids) != len(set(recorded_ids)) or set(recorded_ids) != {item["identity"] for item in current["items"]}:
+        raise ValueError("Validated reading identities do not match the current acquired papers")
+    aggregate = directory / "read.md"
+    if not aggregate.is_file() or aggregate.read_text(encoding="utf-8") != _aggregate(current["items"]):
+        raise ValueError("Aggregated read.md changed or is stale; rerun validate-reads")
+    return current
+
+
+def _current_fast_items(directory: Path, plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, tuple[int, dict[str, Any]]]]:
+    payload = read_json(directory / "codex_fast_batches.json", {})
+    modes = {"codex_fast_three_batches", "codex_fast_batches"}
+    if (read_json(directory / "reading_mode.json", {}).get("mode") not in modes
+            or payload.get("status") != "ready" or payload.get("reading_mode") not in modes
+            or payload.get("authorization") not in {"native_selected", "user_disabled_claude", "plan_claude_unavailable", "observed_claude_unavailable"}
+            or not _fast_reading_authorized(directory, plan)
+            or payload.get("fulltext_results_fingerprint") != stable_hash(read_json(directory / "full_text_results.json", {}))):
+        raise ValueError("Codex reading batches are stale, incomplete, or unauthorized")
+    acquired = {clean(item.get("identity")): item for item in _fulltext_items(directory)}
+    context = _research_context(directory)
+    expected = {}
+    if payload.get("research_context", {}) != context:
+        raise ValueError("Codex reading batches belong to a different research context")
+    for batch in payload.get("batches") or []:
+        for item in batch.get("items") or []:
+            identity = clean(item.get("identity"))
+            if identity in expected or identity not in acquired:
+                raise ValueError("Codex reading batches contain duplicate or unexpected paper identities")
+            source = acquired[identity]
+            fingerprints = _fingerprints(source)
+            if (item.get("research_context", {}) != context
+                    or item.get("source_evidence") != _source_evidence(source.get("paper") or {})
+                    or clean(item.get("full_text_path")) != clean(source.get("text_path"))
+                    or clean(item.get("local_pdf_path")) != clean(source.get("pdf_path"))
+                    or item.get("full_text_sha256") != fingerprints["full_text_sha256"]
+                    or item.get("pdf_sha256", "") != fingerprints["pdf_sha256"]):
+                raise ValueError("Codex reading input or context changed; prepare fresh batches")
+            expected[identity] = (int(batch.get("batch_id") or 0), item)
+    if set(expected) != set(acquired):
+        raise ValueError("Codex reading batches do not cover the current acquired papers")
+    return payload, expected
 
 
 def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str, Any]:
@@ -516,27 +697,17 @@ def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str
         raise ValueError("This run was not planned for recommendation; do not execute final ranking on an intermediate workflow")
     metadata = read_json(directory / "metadata.json", {})
     shortlist = read_json(directory / "shortlist.json", {})
-    read_artifacts = read_json(directory / "read_artifacts.json", {})
-    fast_batches = read_json(directory / "codex_fast_batches.json", {})
     reading_mode = read_json(directory / "reading_mode.json", {}).get("mode")
-    fast_mode = reading_mode == "codex_fast_three_batches" and isinstance(fast_batches, dict) and fast_batches.get("status") == "ready" and fast_batches.get("reading_mode") == "codex_fast_three_batches"
-    if fast_mode and not _fast_reading_authorized(directory, plan):
-        raise ValueError("Codex fast-reading artifacts lack an explicit or observed Claude-unavailable authorization")
-    if not fast_mode and (not isinstance(read_artifacts, dict) or read_artifacts.get("status") != "complete" or read_artifacts.get("read_contract_version") != READ_CONTRACT_VERSION):
-        raise ValueError("Default Claude mode requires one validated single-paper read.md per acquired paper")
-    reads = {clean(item.get("identity")): item for item in read_artifacts.get("items") or [] if isinstance(item, dict)}
-    fast_assignment = {
-        clean(item.get("identity")): int(batch.get("batch_id") or 0)
-        for batch in fast_batches.get("batches") or [] if isinstance(batch, dict)
-        for item in batch.get("items") or [] if isinstance(item, dict)
-    } if fast_mode else {}
+    native_modes = {"codex_fast_three_batches", "codex_fast_batches"}
+    fast_mode = reading_mode in native_modes
+    if fast_mode:
+        fast_batches, fast_items = _current_fast_items(directory, plan)
+        reads = {}
+    else:
+        read_artifacts = _current_reads(directory)
+        reads = {item["identity"]: item for item in read_artifacts["items"]}
     fulltext = read_json(directory / "full_text_results.json", {})
     fulltext_fingerprint = stable_hash(fulltext)
-    if fast_mode:
-        if fast_batches.get("fulltext_results_fingerprint") != fulltext_fingerprint:
-            raise ValueError("Codex fast-reading batches are stale because full-text results changed")
-    elif read_artifacts.get("fulltext_results_fingerprint") != fulltext_fingerprint:
-        raise ValueError("Validated single-paper reads are stale because full-text results changed")
     metadata_fingerprint = metadata.get("metadata_fingerprint")
     if metadata_fingerprint and (shortlist.get("metadata_fingerprint") != metadata_fingerprint or fulltext.get("metadata_fingerprint") != metadata_fingerprint or fulltext.get("shortlist_fingerprint") != stable_hash(shortlist)):
         raise ValueError("Downstream artifacts are stale because metadata or shortlist changed; rerun from shortlist/fulltext")
@@ -561,8 +732,9 @@ def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str
         if not cited_path.is_file() or cited_path.resolve() != expected_path.resolve():
             raise ValueError(f"evidence card {index} must cite the exact acquired full-text path")
         if fast_mode:
-            if int(card.get("batch_id") or 0) != fast_assignment.get(identity):
-                raise ValueError(f"evidence card {index} has the wrong three-way Codex batch assignment")
+            batch_id, expected = fast_items[identity]
+            if not _fast_card_valid(card, expected, batch_id):
+                raise ValueError(f"evidence card {index} has invalid Codex reading evidence or changed input")
         else:
             read_path = Path(clean(card.get("read_path"))).expanduser()
             expected_read_path = Path(clean(reads[identity].get("read_path"))).expanduser()
@@ -576,6 +748,11 @@ def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str
         required_text = ("summary", "decisive_evidence", "limitations", "borrowable_elements", "confidence")
         if any(not card.get(key) for key in required_text):
             raise ValueError(f"evidence card {index} lacks required scientific analysis fields")
+        disposition = clean(card.get("recommendation_status"))
+        if disposition not in {"recommend", "watch", "exclude"} or not clean(card.get("quality_assessment")):
+            raise ValueError(f"evidence card {index} requires recommendation_status (recommend/watch/exclude) and a grounded quality_assessment")
+        if ((ready[identity].get("paper") or {}).get("metadata") or {}).get("is_retracted") is True and disposition != "exclude":
+            raise ValueError(f"evidence card {index}: a known retracted paper must be excluded from positive recommendations")
         validated[identity] = {**card, **values, "final_score": total}
     missing = sorted(set(ready) - set(validated))
     if missing:
@@ -589,17 +766,22 @@ def finalize(run_dir: Path, evidence_path: Path, target: int | None) -> dict[str
     target_count = int(target if target is not None else planned_target or DEFAULT_FINAL_TARGET)
     if target_count < 1:
         raise ValueError("final target must be a positive integer")
+    eligible = [item for item in ordered if item["recommendation_status"] == "recommend"]
     payload = {
         "schema_version": 1,
         "run_id": directory.name,
         "target_count": target_count,
-        "actual_count": min(target_count, len(ordered)),
-        "shortfall": max(0, target_count - len(ordered)),
+        "actual_count": min(target_count, len(eligible)),
+        "shortfall": max(0, target_count - len(eligible)),
         "read_and_scored_count": len(ordered),
+        "fulltext_coverage": fulltext_coverage(fulltext, shortlist),
         "read_contract_version": READ_CONTRACT_VERSION,
-        "reading_mode": "codex_fast_three_batches" if fast_mode else "external_claude_per_paper",
+        "reading_mode": reading_mode if fast_mode else "external_claude_per_paper",
+        "reading_fingerprint": stable_hash(fast_batches) if fast_mode else read_artifacts["reading_fingerprint"],
         "ranking": ordered,
-        "recommendations": ordered[:target_count],
+        "recommendations": eligible[:target_count],
+        "watchlist": [item for item in ordered if item["recommendation_status"] == "watch"],
+        "excluded": [item for item in ordered if item["recommendation_status"] == "exclude"],
         "generated_at": now_iso(),
         "metadata_fingerprint": metadata.get("metadata_fingerprint"),
         "shortlist_fingerprint": stable_hash(shortlist),
@@ -619,10 +801,31 @@ def complete(run_dir: Path, recommendations_path: Path) -> dict[str, Any]:
         raise ValueError("This run was not planned to finish at recommendation; create or update the proper active run plan")
     ranking = read_json(directory / "final_ranking.json", {})
     aggregate_reads = directory / "read.md"
-    if ranking.get("reading_mode") != "codex_fast_three_batches" and (not aggregate_reads.is_file() or len(aggregate_reads.read_text(encoding="utf-8").strip()) < 200):
+    if ranking.get("reading_mode") not in {"codex_fast_three_batches", "codex_fast_batches"} and (not aggregate_reads.is_file() or len(aggregate_reads.read_text(encoding="utf-8").strip()) < 200):
         raise ValueError("Aggregated read.md is missing or incomplete")
     if ranking.get("read_contract_version") != READ_CONTRACT_VERSION:
         raise ValueError("final_ranking.json uses a stale reading contract; regenerate all per-paper reads and ranking")
+    ranked = ranking.get("ranking") or []
+    ranked_ids = [clean(card.get("identity")) for card in ranked if isinstance(card, dict)]
+    if len(ranked_ids) != len(ranked) or len(ranked_ids) != len(set(ranked_ids)):
+        raise ValueError("Final ranking contains invalid or duplicate paper identities")
+    if ranking.get("reading_mode") in {"codex_fast_three_batches", "codex_fast_batches"}:
+        fast_batches, expected = _current_fast_items(directory, plan)
+        if (set(ranked_ids) != set(expected)
+                or any(not _fast_card_valid(card, expected[identity][1], expected[identity][0]) for card, identity in zip(ranked, ranked_ids))):
+            raise ValueError("Final ranking no longer has valid Codex reading evidence for every paper")
+        reading_fingerprint = stable_hash(fast_batches)
+    else:
+        current = _current_reads(directory)
+        expected = {item["identity"]: item for item in current["items"]}
+        if set(ranked_ids) != set(expected) or any(
+            Path(clean(card.get(key))).expanduser().resolve() != Path(expected[identity][key]).resolve()
+            for card, identity in zip(ranked, ranked_ids) for key in ("read_path", "full_text_path")
+        ):
+            raise ValueError("Final ranking no longer cites the validated reading for every paper")
+        reading_fingerprint = current["reading_fingerprint"]
+    if ranking.get("reading_fingerprint") != reading_fingerprint:
+        raise ValueError("Reading evidence changed after final ranking; rerun finalize")
     metadata = read_json(directory / "metadata.json", {})
     shortlist = read_json(directory / "shortlist.json", {})
     fulltext = read_json(directory / "full_text_results.json", {})
@@ -634,8 +837,14 @@ def complete(run_dir: Path, recommendations_path: Path) -> dict[str, Any]:
     ):
         raise ValueError("final_ranking.json is stale because upstream metadata changed; rerun downstream stages")
     recommendations = ranking.get("recommendations") if isinstance(ranking, dict) else None
-    if not isinstance(recommendations, list) or not recommendations:
-        raise ValueError("final_ranking.json has no recommendations")
+    if not isinstance(recommendations, list) or not ranked or ranking.get("read_and_scored_count") != len(ranked):
+        raise ValueError("final_ranking.json lacks completed evidence-based selection")
+    ranked_by_id = dict(zip(ranked_ids, ranked))
+    recommended_ids = [clean(item.get("identity")) for item in recommendations if isinstance(item, dict)]
+    if (len(recommended_ids) != len(recommendations) or len(recommended_ids) != len(set(recommended_ids))
+            or any(item != ranked_by_id.get(identity) or item.get("recommendation_status") != "recommend"
+                   for item, identity in zip(recommendations, recommended_ids))):
+        raise ValueError("Final recommendations do not match the validated ranked papers")
     text = recommendations_path.read_text(encoding="utf-8")
     if len(text.strip()) < 200:
         raise ValueError("recommendations.md is too short to contain useful recommendations")
@@ -646,30 +855,35 @@ def complete(run_dir: Path, recommendations_path: Path) -> dict[str, Any]:
     if recommendations_path.resolve() != target.resolve():
         write_text(target, text)
     state = update_run(directory, stage="complete", status="complete", counts={"final_actual": len(recommendations)})
-    return {"status": "complete", "run_id": directory.name, "run_dir": str(directory), "recommendation_count": len(recommendations), "run_state": state}
+    return {"status": "complete", "run_id": directory.name, "run_dir": str(directory), "recommendation_count": len(recommendations),
+            "fulltext_coverage": fulltext_coverage(fulltext, shortlist), "run_state": state}
 
 
-def finish_stage(run_dir: Path, stage: str) -> dict[str, Any]:
+def finish_stage(run_dir: Path, stage: str, report_path: Path | None = None) -> dict[str, Any]:
     directory = require_run(run_dir)
     stage_name = clean(stage).lower()
     plan = read_json(directory / "plan.json", {})
     _require_plan_unchanged(directory, plan)
     planned_stop = clean((plan.get("workflow") or {}).get("stop_after")).lower()
+    coverage = {}
     if planned_stop != stage_name:
         raise ValueError(f"Plan stop_after is {planned_stop or 'missing'}, not {stage_name}; do not mark an intermediate stage complete")
     if stage_name == "metadata":
         artifact = read_json(directory / "metadata.json", {})
+        _require_usable_metadata(artifact, plan)
         count = len(artifact.get("papers") or [])
-        valid = artifact.get("status") == "complete"
+        valid = artifact.get("status") in {"complete", "complete_with_gaps"}
     elif stage_name == "shortlist":
         artifact = read_json(directory / "shortlist.json", {})
         metadata = read_json(directory / "metadata.json", {})
         count = len(artifact.get("papers") or [])
-        valid = metadata.get("status") == "complete" and count > 0 and artifact.get("metadata_fingerprint") == metadata.get("metadata_fingerprint")
+        _require_usable_metadata(metadata, plan)
+        valid = count > 0 and artifact.get("metadata_fingerprint") == metadata.get("metadata_fingerprint")
     elif stage_name == "fulltext":
         artifact = read_json(directory / "full_text_results.json", {})
         metadata = read_json(directory / "metadata.json", {})
         shortlist = read_json(directory / "shortlist.json", {})
+        coverage = {"fulltext_coverage": fulltext_coverage(artifact, shortlist)}
         count = sum(item.get("full_text_available") is True for item in artifact.get("items") or [] if isinstance(item, dict))
         valid = (
             artifact.get("status") in {"complete", "complete_with_gaps"}
@@ -679,16 +893,11 @@ def finish_stage(run_dir: Path, stage: str) -> dict[str, Any]:
         )
     elif stage_name == "reading":
         artifact = read_json(directory / "read_artifacts.json", {})
-        if read_json(directory / "reading_mode.json", {}).get("mode") == "codex_fast_three_batches":
-            fast_payload = read_json(directory / "codex_fast_batches.json", {})
+        if read_json(directory / "reading_mode.json", {}).get("mode") in {"codex_fast_three_batches", "codex_fast_batches"}:
+            fast_payload, expected_items = _current_fast_items(directory, plan)
             batches = fast_payload.get("batches") or []
             results = [read_json(Path(clean(batch.get("result_path"))), None) for batch in batches if isinstance(batch, dict)]
             count = sum(len(result) for result in results if isinstance(result, list))
-            expected_items = {
-                clean(item.get("identity")): (int(batch.get("batch_id") or 0), item)
-                for batch in batches if isinstance(batch, dict)
-                for item in batch.get("items") or [] if isinstance(item, dict)
-            }
             flat = [item for result in results if isinstance(result, list) for item in result if isinstance(item, dict)]
             actual_ids = [clean(item.get("identity")) for item in flat]
             fulltext = read_json(directory / "full_text_results.json", {})
@@ -698,22 +907,23 @@ def finish_stage(run_dir: Path, stage: str) -> dict[str, Any]:
             )
             valid = (
                 _fast_reading_authorized(directory, plan)
-                and fast_payload.get("authorization") in {"user_disabled_claude", "plan_claude_unavailable", "observed_claude_unavailable"}
+                and fast_payload.get("authorization") in {"native_selected", "user_disabled_claude", "plan_claude_unavailable", "observed_claude_unavailable"}
                 and bool(expected_items)
                 and count == len(expected_items)
                 and len(actual_ids) == len(set(actual_ids))
-                and len(results) == 3
+                and len(results) == int(fast_payload.get("batch_count") or 3)
                 and all(isinstance(result, list) for result in results)
                 and set(actual_ids) == set(expected_items)
                 and cards_valid
                 and fast_payload.get("fulltext_results_fingerprint") == stable_hash(fulltext)
             )
         else:
+            artifact = _current_reads(directory)
             count = int(artifact.get("validated_count") or 0)
             fulltext = read_json(directory / "full_text_results.json", {})
             valid = (
                 read_json(directory / "reading_mode.json", {}).get("mode") == "external_claude_per_paper"
-                and clean((plan.get("workflow") or {}).get("reading_preference")).lower() != "codex_fast"
+                and clean((plan.get("workflow") or {}).get("reading_preference")).lower() not in {"codex", "codex_fast"}
                 and artifact.get("status") == "complete"
                 and count > 0
                 and artifact.get("fulltext_results_fingerprint") == stable_hash(fulltext)
@@ -722,5 +932,18 @@ def finish_stage(run_dir: Path, stage: str) -> dict[str, Any]:
         raise ValueError("finish-stage supports metadata, shortlist, fulltext, or reading")
     if not valid:
         raise ValueError(f"Cannot finish at {stage_name}; its required artifact is missing or incomplete")
+    if stage_name == "reading":
+        coverage = {"fulltext_coverage": fulltext_coverage(fulltext, read_json(directory / "shortlist.json", {}))}
+    if report_path is not None:
+        report = report_path.read_text(encoding="utf-8").strip()
+        if not report:
+            raise ValueError("The synthesis report is empty")
+        if report_path.resolve() != (directory / "recommendations.md").resolve():
+            write_text(directory / "recommendations.md", report + "\n")
     state = update_run(directory, stage=f"{stage_name}_complete", status="complete", counts={f"{stage_name}_items": count})
-    return {"status": "complete", "run_id": directory.name, "run_dir": str(directory), "completed_stage": stage_name, "item_count": count, "run_state": state}
+    return {"status": "complete", "run_id": directory.name, "run_dir": str(directory), "completed_stage": stage_name, "item_count": count,
+            **coverage,
+            "validation_scope": "artifact consistency; not scientific correctness or field-wide coverage",
+            "report_path": str(directory / "recommendations.md") if (directory / "recommendations.md").is_file() else None,
+            "source_gaps": [r for r in read_json(directory / "metadata.json", {}).get("source_receipts", [])
+                            if r.get("status") not in {"complete", "authoritative_empty"}], "run_state": state}

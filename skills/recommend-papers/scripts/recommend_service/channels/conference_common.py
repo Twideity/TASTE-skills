@@ -5,7 +5,7 @@ from typing import Any, Iterable
 
 from ..storage import stable_hash
 from .identifiers import canonical
-from .runtime import abstract_is_available_or_verified, clean, required_metadata_audit
+from .runtime import abstract_is_available_or_verified, clean, required_metadata_audit, conference_required_fields
 
 
 def _date_text(value: Any) -> str:
@@ -16,7 +16,9 @@ def _date_text(value: Any) -> str:
 def _paper_identity(row: dict[str, Any]) -> str:
     identifiers = row.get("identifiers") if isinstance(row.get("identifiers"), dict) else {}
     for key in ("doi", "arxiv_id", "openreview_id", "pmcid", "acl_anthology_id", "ijcai_paper_id"):
-        value = clean(identifiers.get(key) or row.get(key)).lower()
+        value = clean(identifiers.get(key) or row.get(key))
+        if key in {"doi", "pmcid"}:
+            value = value.lower()
         if value:
             return f"{key}:{value}"
     title = re.sub(r"[^a-z0-9]+", "", clean(row.get("title")).lower())
@@ -57,7 +59,7 @@ def _metadata_audit(
         "invalid_abstract_count": len(invalid_abstracts),
         "invalid_abstract_examples": invalid_abstracts[:5],
         "category_coverage": round(categorized / count, 6) if count else 0.0,
-        "full_abstract_required": True,
+        "full_abstract_required": "abstract" in required_fields,
         "official_categories_expected": require_official_categories,
         "metadata_completeness_ok": complete,
         **required,
@@ -128,7 +130,9 @@ def conference_cache_validator(
         )
         audit = _metadata_audit(
             rows,
-            required_fields=required_fields,
+            required_fields=conference_required_fields(
+                required_fields, allow_metadata_gaps=source.get("allow_metadata_gaps") is True
+            ),
             require_official_categories=source.get("require_official_categories") is True,
         )
         adapter_ok = not adapter_allowlist or clean(receipt.get("adapter")) in adapter_allowlist
@@ -146,6 +150,7 @@ def conference_cache_validator(
             except (TypeError, ValueError):
                 evidence_ok = False
         audit.update({
+            "declared_metadata_audit": required_metadata_audit(rows, required_fields),
             "requested_year": expected_year,
             "wrong_year_count": sum(year != expected_year for year in row_years),
             "wrong_venue_count": sum(value != channel_id for value in row_venues),

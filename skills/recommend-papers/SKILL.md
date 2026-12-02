@@ -1,47 +1,24 @@
 ---
 name: recommend-papers
-description: Find, acquire, read, compare, and recommend scholarly papers across one-shot or multi-turn research. Use when the user explicitly invokes $recommend-papers or when Codex needs real literature evidence to answer discovery, follow-up, related-work, method, experiment, trend, evidence-mapping, or comparison questions. Supports comprehensive, focused, incremental, metadata-only, and custom-stage workflows with reusable metadata/full-text/read caches and per-turn settings.
+description: Discover scholarly work with high recall, screen original evidence, and recommend studies for a researcher's question. Also supports focused comparisons and follow-up research.
 ---
 
-# Recommend papers
+# Discover and assess research
 
-Keep research scoping, metadata scoring, final comparison, and synthesis in the controlling Codex. Use the bundled backend for crawling, normalization, identity checks, caching, artifact validation, and run state. Use external Claude processes for default per-paper reading; use Codex subagents only for the explicit fallback below.
+For a broad survey, inspect which collections the initial candidates actually cover. If they come only from a preprint index, search the relevant proceedings or journals independently and bring their results into the initial screen. An official publisher directory can also list research volumes separately from the main proceedings. Check what every query still requires. If all require the intervention’s name, also search for the task and the outcome the user cares about without that name. This can find evaluations of the failure itself and systems papers that use different terminology. Check scholarly web search and official project pages for recent work. On arXiv, use `announcements CATEGORY --since START --until END` for new papers. For new evidence in revised papers, `--replacements` screens the latest daily batch. Compare [two adjacent originals](references/research-modes.md#compare-adjacent-arxiv-versions). For a catalog request, return the requested records, edition and coverage. A focused technical comparison can start with the relevant originals.
 
-## Load the contracts
+## Screen a broad survey
 
-Read only the references needed for the current stage:
+Run the bundled `scripts/paper_service.py` directly against public sources. On first use of a copied skill directory, run its `python3 install.py` if the CLI reports a missing runtime. Use `topic --source datacite-arxiv --phrase-words` for broad preprint queries where a phrase can be reworded, or `candidates VENUE:YEAR --fetch` for an uncached conference edition. For searches through the present, omit `--until` to use the current UTC date. A configured TASTE server can share existing collections and PDFs. The [search and reading guide](references/research-modes.md#quick-candidate-search) gives source-specific queries, paging and coverage limits. For life sciences, see [biology sources and dates](references/bio-research.md).
 
-- Read `references/service-contract.md` before backend commands. It defines plans, normal workflow commands, artifacts, reading branches, and completion rules.
-- Read `references/channel-contracts.md` before selecting or acquiring channels.
-- Read `references/research-modes.md` before choosing a mode, reusing evidence, or selecting an endpoint.
-- Read `references/scoring-rubric.md` before metadata scoring or final ranking.
-- Apply `references/defaults.json` only to fields the user and conversation did not specify.
+Include plausible web and citation leads in the same initial screen as index results. Save their titles, URLs and available excerpts with the [other discovery inputs](references/research-modes.md#screening-saved-results), then run `pool INPUT... --output papers.json`. Complete the initial screen as a distinct task before choosing what to cite. Give the reader the research question and a bounded inventory. Read full abstracts with `candidates papers.json --remaining --screen`. For a large pool export `--screen review.jsonl` and assign disjoint ranges to independent readers when available and authorized. Save each decision and its reason as you go. Follow `next_offset` on an unchanged view; after recording decisions, resume `--remaining decisions.jsonl` at offset zero. Check the remaining count before synthesis. A requested list length limits the recommendations.
 
-## Runtime and safety
+When the task and outcome fit but the main method falls outside scope, check the baselines, subgroups or appendix before excluding the paper. For unresolved cases, `--deferred DECISIONS.jsonl` brings back the specific reasons to inspect the originals. Append the resulting decisions. Use `--follow-up` to skim plausible papers’ methods, comparisons and results before choosing recommendations. Distinguish papers queued for reading from originals actually examined.
 
-Follow the runtime resolution and safety rules in `service-contract.md` exactly. Resolve `SERVICE` only relative to this installed skill, use the interpreter recorded by the installer, and keep all runtime writes below the returned work/run directories. If that runtime is missing or incomplete, stop and tell the user to rerun the repository root `install.py`.
+## Assess and report
 
-Write only the current run artifacts required by `service-contract.md`; do not edit the skill or unrelated files.
+For scientific claims, Codex reads the paper and relevant appendices, including when a project page describes a narrower demonstration. For a decisive number, verify the row, full column heading and units in the original. Check how the comparison groups were formed. If a result hinges on automatic labels, inspect released examples when available and distinguish verified errors from an estimated error rate. Check that the same experiment meets the requested conditions together. If only separate averages are shown, use published per-setting results when available and label your recomputation. Check which comparable baseline performs best under the requested conditions and which inputs were available at the time. When a result depends on code, distinguish the released implementation from what can be established about the reported run. For a trend, check which independent studies replicate or qualify the finding. A later version may reuse earlier measurements.
 
-## Scope and plan
+Report directly in the conversation unless asked otherwise. Lead with findings relevant to the user's decision. For studies used as evidence, give teams, first public dates, publication or withdrawal status, primary links and the version supporting each decisive result. Distinguish submission from public availability when dating new work. Define unfamiliar terms. Explain what the evidence establishes, what is inferred and which gaps matter. Finish when the scoped inventories have been screened and further searches add little consequential evidence; a survey has no default timer.
 
-Apply the precedence, mode, reuse, and conversation-state rules in `research-modes.md`. Use `defaults.json` only for unspecified settings, select sources under `channel-contracts.md`, and write `<run_dir>/plan.json` exactly as required by `service-contract.md`.
-
-## Workflow
-
-1. Run `doctor`; stop and report its diagnostic unless it returns `status: ok`. Inspect any known reusable run evidence and choose the mode and endpoint.
-2. When backend work is needed and no same-scope active run exists, run `init-run`, optionally with a completed parent, mode, and question. Use `catalog` for registered conference choices. Do not resume a run blocked by metadata acquisition, metadata reuse, or source coverage; the single reading-repair exception is in step 7.
-3. For a new run, write and review the plan, then run `metadata`; for a same-scope active run, continue from its first incomplete stage only when `inspect` reports `reuse_audit.reusable: true` and its source receipts still satisfy the current channel contracts. If the audit is stale or a receipt lacks a required current selection/exhaustion field, create a new run and reacquire metadata. If a command yields a live session, wait on that same process until its final receipt.
-4. Inspect every source receipt. Require complete coverage and the channel-specific exhaustion proof; treat transient failures as unresolved, never as absence. Do not continue past weak coverage.
-5. For a metadata endpoint, run `finish-stage --stage metadata`. Otherwise score every metadata identity using only title and abstract, run `shortlist`, and finish there if requested.
-6. When stronger evidence is needed, run `fulltext` for every shortlisted paper. Treat cooldown/challenge results as temporary. Finish at `fulltext` when requested.
-7. Select the reading branch from the whole conversation before dispatch:
-   - Default: run `prepare-reads`, `claude-reads --workers 16`, and `validate-reads`. Omit `--timeout` so the 360-second default applies; do not pass a shorter timeout unless the user explicitly requests it. Give each paper one fresh external Claude process through the bounded pool. A failed validation may mark the run `blocked`; retry its failed papers once in that same run with `--only-failed`, validate again, then report remaining failures.
-   - Proven Claude unavailable or explicitly disabled: run `prepare-fast-read-batches`, start exactly three Codex subagents for the three manifests, and merge their complete batch evidence. Do not run or emulate the per-paper Claude artifact path.
-8. Finish at `reading` when requested. For recommendations, create one evidence card per successfully acquired full text, reread close calls, run `finalize`, write the cross-paper synthesis, and run `complete`.
-
-## Evidence discipline
-
-Treat metadata relevance as triage, not scientific proof. Acquire full text before making method, experiment, limitation, or comparison claims not supported by abstracts. Preserve exact paper identity across every fallback, separate reported evidence from Codex inference, and record retraction, supersession, uncertainty, and missing evidence.
-
-Never claim success while the run is active or any selected source lacks its completion proof. Report the chosen reading mode, channel/date coverage, full-text gaps, read/scored counts, and recommendation shortfall. Never upload, push, or export unless the user separately requests it.
+Use [managed runs](references/service-contract.md) for saved stages, reading notes or explicit rankings. The optional external Claude reader is available on request.

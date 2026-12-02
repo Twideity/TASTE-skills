@@ -2,21 +2,23 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .base import Channel, FullTextCachePolicy, FullTextPolicy, MetadataPolicy
 from .fulltext_common import arxiv_html_policy, owner_matcher
-from .runtime import clean
+from .runtime import clean, abstract_is_real
 from ..http import bounded_request_policy, cooldown_remaining, get, receipt
-from ..storage import DATA_ROOT, METADATA_CACHE_ROOT
+from ..storage import DATA_ROOT, METADATA_CACHE_ROOT, now_iso, read_json, stable_hash, write_json
 from ..defaults import CACHE_POLICY, METADATA_CACHE_MAX_AGE_DAYS
 
 ID = "arxiv"
+QUERY_PAGE_DEPTH = 10000
 SOURCE = "arXiv"
-METADATA_SCHEMA = 4
-FULLTEXT_SCHEMA = 4
+METADATA_SCHEMA = 6
+FULLTEXT_SCHEMA = 5
 REQUIRED_METADATA_FIELDS = (
     "title", "abstract", "authors", "published", "year", "venue", "url", "pdf_url",
     "categories", "identifiers.arxiv_id", "identifiers.arxiv_versioned_id",
@@ -59,6 +61,8 @@ def parse_atom_entries(root: ET.Element) -> list[dict[str, Any]]:
                 if clean(author.findtext("atom:name", default="", namespaces=ARXIV_NS))
             ],
             "published": clean(entry.findtext("atom:published", default="", namespaces=ARXIV_NS)),
+            "published_date_type": "arxiv_v1_submission",
+            "updated": clean(entry.findtext("atom:updated", default="", namespaces=ARXIV_NS)),
             "url": f"https://arxiv.org/abs/{versioned_id}",
             "pdf_url": f"https://arxiv.org/pdf/{versioned_id}",
             "venue": SOURCE,
@@ -73,6 +77,16 @@ def parse_atom_entries(root: ET.Element) -> list[dict[str, Any]]:
                 "doi": clean(entry.findtext("arxiv:doi", default="", namespaces=ARXIV_NS)),
             },
         })
+        row=rows[-1]
+        if row["abstract"] and not abstract_is_real(row["abstract"]):
+            row["metadata"]={"official_short_abstract":{"source":"arxiv_atom_summary","value":row["abstract"],
+                                "source_url":row["url"],"versioned_id":versioned_id}}
+        journal_ref = clean(entry.findtext("arxiv:journal_ref", default="", namespaces=ARXIV_NS))
+        if journal_ref:
+            row.setdefault("metadata", {})["arxiv_journal_ref"] = journal_ref
+        comment = clean(entry.findtext("arxiv:comment", default="", namespaces=ARXIV_NS))
+        if comment:
+            row["arxiv_comment"] = comment
     return rows
 
 
@@ -85,7 +99,7 @@ def _author_families(value: Any) -> set[str]:
         return set().union(*(_author_families(item) for item in value.values())) if value else set()
     if isinstance(value, list):
         return set().union(*(_author_families(item) for item in value)) if value else set()
-    parts = re.findall(r"[A-Za-z][A-Za-z'-]+", clean(value).lower())
+    parts = re.findall(r"[A-Za-z][A-Za-z'-]+", clean(value).split(",", 1)[0].lower())
     return {parts[-1]} if parts else set()
 
 
@@ -110,7 +124,7 @@ def _title_search_query(paper: dict[str, Any]) -> str:
     identifiers = paper.get("identifiers") if isinstance(paper.get("identifiers"), dict) else {}
     doi = _doi(identifiers.get("doi") or paper.get("doi"))
     authors = paper.get("authors") if isinstance(paper.get("authors"), list) else []
-    authors = [_quoted_query(author) for author in authors if _quoted_query(author)]
+    authors = [_quoted_query(" ".join(reversed(str(author).split(",", 1)))) for author in authors if _quoted_query(author)]
     clauses = [f'ti:"{_quoted_query(title)}"']
     if doi:
         clauses.append(f'all:"{_quoted_query(doi)}"')
@@ -400,10 +414,12 @@ def page_stage_path(category: str, start_date: str, end_date: str, offset: int) 
 def fetch_metadata(spec: dict[str, Any]):
     from ..metadata import fetch_arxiv_cached
 
+    if clean(spec.get("query")) or spec.get("date_field") == "updated":
+        return fetch_query_metadata(spec)
     return fetch_arxiv_cached(
         spec,
         policy=clean(spec.get("_cache_policy") or CACHE_POLICY),
-        max_age_days=float(spec.get("_metadata_cache_max_age_days") or METADATA_CACHE_MAX_AGE_DAYS),
+        max_age_days=float(spec.get("_metadata_cache_max_age_days", METADATA_CACHE_MAX_AGE_DAYS)),
     )
 
 
@@ -451,7 +467,8 @@ def validate_fulltext_identity(
     expected = cache_identity(paper)["arxiv_versioned_id"]
     kind_match = clean(attempt.get("kind")) == "arxiv_official_pdf"
     exact_version_match = False
-    for name in ("requested_url", "url"):
+    # Validate the response locator, not just the URL we intended to fetch.
+    for name in (("url",) if clean(attempt.get("url")) else ("requested_url",)):
         parsed = urlparse(unquote(clean(attempt.get(name))))
         host = parsed.netloc.lower()
         if host != "arxiv.org" and not host.endswith(".arxiv.org"):
@@ -473,11 +490,83 @@ def validate_fulltext_identity(
     }
 
 
+def contributor_names(paper: dict[str, Any]) -> list[str]:
+    return sorted(clean(name).casefold() for name in paper.get("authors") or [])
+
+
+def linked_contributor_roster(paper: dict[str, Any], pdf_path: Path, attempt: dict[str, Any]) -> dict[str, Any] | None:
+    """Verify a team byline against the author roster it links to in the PDF."""
+    import pymupdf as fitz
+
+    expected = cache_identity(paper)["arxiv_versioned_id"]
+    authors = contributor_names(paper)
+    with fitz.open(pdf_path) as document:
+        first = document[0]
+        blocks = first.get_text("blocks")
+        if len(blocks) < 2:
+            return None
+        byline = re.fullmatch(r".+?\b(?:team|consortium|collaboration)\s*\(([^()]+)\)\.?", clean(blocks[1][4]), re.I)
+        if not byline or not re.search(r"\b(?:contributors|authors|members)\b", byline[1], re.I):
+            return None
+        appendix = re.search(r"\bAppendix ([a-z])\b", byline[1], re.I)
+        if not appendix or not authors:
+            return None
+        audit = {"appendix": appendix[1].upper(), "expected_authors": len(authors), "accepted": False}
+        stamp = re.search(r"(?im)^arxiv:\s*(\S+)", first.get_text())
+        if (
+            clean(attempt.get("url")).removesuffix(".pdf") != f"https://arxiv.org/pdf/{expected}"
+            or not stamp or stamp[1].lower() != expected
+            or clean(blocks[0][4]).casefold() != clean(paper.get("title")).casefold()
+        ):
+            return audit
+
+        byline_rect = fitz.Rect(blocks[1][:4])
+        targets = {
+            link["page"] for link in first.get_links()
+            if link["kind"] in {fitz.LINK_GOTO, fitz.LINK_NAMED}
+            and 0 < link.get("page", -1) < len(document) and byline_rect.intersects(link["from"])
+        }
+        if len(targets) != 1:
+            return audit
+        page = targets.pop()
+        audit["page"] = page + 1
+        blocks = document[page].get_text("blocks")
+        heading = rf"(?:Appendix )?{appendix[1]}[.:]? (?:List of )?(?:Contributors|Authors)"
+        if not blocks or not re.fullmatch(heading, clean(blocks[0][4]), re.I):
+            return audit
+
+        paragraphs = []
+        for block in blocks[1:]:
+            paragraph = clean(block[4])
+            if (re.match(r"^(?:Appendix )?(?:[A-Z]|\d+(?:\.\d+)*)[.:]?\s", paragraph)
+                    or re.match(r"^(?:References|Bibliography|Acknowledgements|Acknowledgments)\b", paragraph, re.I)):
+                break
+            if paragraph and not paragraph.isdecimal():
+                paragraphs.append(paragraph)
+
+        roster = []
+        for paragraph in paragraphs:
+            group = re.fullmatch(r"[\w /&-]{1,60}:\s*(.+)", paragraph)
+            if group:
+                names = group[1]
+            elif len(paragraphs) == 1:
+                names = paragraph  # An unlabelled list must occupy the whole section.
+            elif roster:
+                break
+            else:
+                continue
+            roster.extend(name.casefold() for name in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", names.removesuffix("."), flags=re.I))
+        audit.update(roster_authors=len(roster), accepted=sorted(roster) == authors)
+        return audit
+
+
 def cache_matches(paper: dict[str, Any], cached_paper: dict[str, Any]) -> bool:
     return cache_identity(paper) == cache_identity(cached_paper)
 
 
 def validate_day_cache(payload: dict[str, Any], spec: dict[str, Any]):
+    if clean(spec.get("query")) or spec.get("date_field") == "updated":
+        return validate_query_cache(payload, spec)
     papers = payload.get("papers") if isinstance(payload, dict) and isinstance(payload.get("papers"), list) else []
     day = clean(spec.get("day"))
     category = clean(spec.get("category"))
@@ -505,6 +594,211 @@ def validate_day_cache(payload: dict[str, Any], spec: dict[str, Any]):
     return complete, {"invalid_records": invalid[:5], "duplicate_count": len(identities)-len(set(identities))}
 
 
+def query_scope(spec: dict[str, Any]) -> dict[str, Any]:
+    """Use supported search fields; lastUpdatedDate is a sort, not a search field."""
+    query = clean(spec.get("query"))
+    mode = clean(spec.get("date_field") or "submitted")
+    if mode not in {"submitted", "updated"}:
+        raise ValueError("arXiv date_field must be submitted or updated")
+    start, end = date.fromisoformat(clean(spec.get("start_date"))), date.fromisoformat(clean(spec.get("end_date")))
+    if start > end or end > datetime.now(timezone.utc).date():
+        raise ValueError("arXiv query requires an ordered date range ending no later than today UTC")
+    fields = set(re.findall(r"\b([A-Za-z][A-Za-z0-9_]*):", re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"', "", query)))
+    if fields - {"ti", "au", "abs", "co", "jr", "cat", "rn", "id", "all", "submittedDate"}:
+        raise ValueError(f"Unsupported arXiv search fields: {sorted(fields)}")
+    clauses = [f"({query})"] if query else []
+    categories = spec.get("categories") or []
+    if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]*", str(c)) for c in categories):
+        raise ValueError("Invalid arXiv category")
+    if categories:
+        clauses.append("(" + " OR ".join(f"cat:{c}" for c in categories) + ")")
+    if not clauses:
+        raise ValueError("arXiv updated-date discovery requires a query or categories")
+    if mode == "submitted":
+        clauses.append(f"submittedDate:[{start:%Y%m%d}0000 TO {end:%Y%m%d}2359]")
+    return {"search_query": " AND ".join(clauses), "date_field": mode, "start_date": start.isoformat(), "end_date": end.isoformat()}
+
+
+def query_cache_path(spec: dict[str, Any]) -> Path:
+    return METADATA_CACHE_ROOT / ID / "queries" / f"{stable_hash(query_scope(spec))}.json"
+
+
+def _submitted_windows(scope):
+    start, end = (date.fromisoformat(scope[k]) for k in ("start_date", "end_date"))
+    if start == end:
+        return []
+    mid = start + (end - start) // 2
+    return [((mid + timedelta(days=1)).isoformat(), end.isoformat()), (start.isoformat(), mid.isoformat())]
+
+
+def validate_query_cache(payload: dict[str, Any], spec: dict[str, Any]):
+    from ..metadata import _assert_complete_preprint_rows
+
+    rows, proof = payload.get("papers"), payload.get("receipt")
+    if not isinstance(rows, list) or not isinstance(proof, dict):
+        return False, {"reason": "missing_query_snapshot"}
+    try:
+        _assert_complete_preprint_rows(rows, source=ID)
+    except RuntimeError:
+        return False, {"reason": "incomplete_metadata"}
+    scope = query_scope(spec)
+    field = "updated" if scope["date_field"] == "updated" else "published"
+    dates_ok = all(scope["start_date"] <= clean(row.get(field))[:10] <= scope["end_date"] for row in rows)
+    scanned, total = proof.get("scanned_count"), proof.get("server_total")
+    counts_ok = isinstance(scanned, int) and isinstance(total, int) and len(rows) <= scanned <= total
+    boundary_ok = bool(
+        scope["date_field"] == "updated"
+        and proof.get("exhaustion_proof") == "updated_order_crossed_start_date"
+        and clean(proof.get("oldest_scanned_update"))[:10] < scope["start_date"]
+        and proof.get("updated_order_verified") is True
+    )
+    if scope["date_field"] == "submitted":
+        counts_ok = counts_ok and len(rows) == scanned
+    exhaustion = proof.get("exhaustion_proof")
+    parts = proof.get("requests")
+    split = bool(isinstance(parts, list) and parts and isinstance(parts[0], dict) and parts[0].get("split_by") == "submittedDate")
+    exhausted = exhaustion == "opensearch_total_results_reached" and not split and scanned == total
+    if exhaustion == "submitted_date_partitions_reconciled" and scope["date_field"] == "submitted":
+        bounds = _submitted_windows(scope)
+        if split and bounds and len(parts) == 3 and all(isinstance(p, dict) for p in parts):
+            exhausted = (scanned == total == parts[0].get("server_total") and
+                         all(p.get("scope") == query_scope({**spec, "start_date": a, "end_date": b})
+                             and p.get("count") == sum(a <= row["published"][:10] <= b for row in rows)
+                             for p, (a, b) in zip(parts[1:], bounds)))
+    valid = bool(payload.get("query_schema") == 1 and payload.get("scope") == scope and proof.get("scope") == scope and proof.get("count") == len(rows) and dates_ok and counts_ok and (boundary_ok or exhausted) and proof.get("status") == "complete" and proof.get("exhausted") is True and proof.get("truncated") is False)
+    return valid, {"reason": "query_snapshot_valid" if valid else "query_snapshot_mismatch"}
+
+
+def _topic_page(query, offset, limit, sort, *, timeout):
+    from ..metadata import normalize, _assert_complete_preprint_rows
+
+    params = {"search_query": query, "start": offset, "max_results": limit, "sortBy": sort, "sortOrder": "descending"}
+    response = get("https://export.arxiv.org/api/query", params=params, timeout=timeout)
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    total = root.findtext("{http://a9.com/-/spec/opensearch/1.1/}totalResults")
+    if root.tag != "{http://www.w3.org/2005/Atom}feed" or total is None or not total.isdigit():
+        raise RuntimeError("arXiv query response lacks an Atom feed or totalResults")
+    page = [normalize(row, ID) for row in parse_atom_entries(root)]
+    if len(page) != len(root.findall("atom:entry", ARXIV_NS)):
+        raise RuntimeError("arXiv returned an error or invalid Atom entry")
+    _assert_complete_preprint_rows(page, source=ID)
+    return page, int(total), response
+
+
+def sample_topic(spec, order, limit, abstracts=False):
+    """One current index page, separate from exhaustive metadata snapshots."""
+    scope = query_scope(spec)
+    sort = {"relevance": "relevance", "recent": "submittedDate"}[order]
+    with bounded_request_policy(max_attempts=2, max_wait_seconds=8, wall_timeout_seconds=30):
+        rows, total, response = _topic_page(scope["search_query"], 0, limit, sort, timeout=15)
+    if len(rows) > min(total, limit) or (total and not rows):
+        raise RuntimeError("arXiv page disagrees with the reported result count")
+    if any(not scope["start_date"] <= row["published"] <= scope["end_date"] for row in rows):
+        raise RuntimeError("arXiv ignored the requested submittedDate range")
+    fields = ["title", "published", "url", "arxiv_comment"] + (["abstract"] if abstracts else [])
+    return {"status": "ok", "source": response.url, "order": order, "coverage": "one_index_page",
+            "matched": total, "shown": len(rows), "more": len(rows) < total,
+            "candidates": [{k: r[k] for k in fields if k in r} for r in rows]}
+
+
+def _split_submitted_query(spec, scope, total, parent_page):
+    bounds = _submitted_windows(scope)
+    if not bounds:
+        raise RuntimeError("arXiv single-day topic exceeds safe pagination depth; narrow the query")
+    if any(not scope["start_date"] <= p["published"][:10] <= scope["end_date"] for p in parent_page):
+        raise RuntimeError("arXiv ignored the requested submittedDate range")
+    children = [{**spec, "start_date": a, "end_date": b} for a, b in bounds]
+    # Older child snapshots can disagree with a current parent even at the
+    # same total. Keep successful children; refresh inconsistent ones once.
+    parts = [fetch_query_metadata(child) for child in children]
+    for attempt in range(2):
+        stale = []
+        for i, (papers, _) in enumerate(parts):
+            versions = {p["identifiers"]["arxiv_versioned_id"] for p in papers}
+            if any(p["identifiers"]["arxiv_versioned_id"] not in versions for p in parent_page
+                   if children[i]["start_date"] <= p["published"][:10] <= children[i]["end_date"]):
+                stale.append(i)
+        count_ok = sum(len(papers) for papers, _ in parts) == total
+        if count_ok and not stale:
+            rows = [paper for papers, _ in parts for paper in papers]
+            receipts = [{k: proof[k] for k in ("scope", "count", "snapshot_as_of", "oldest_snapshot_as_of", "cache_path")
+                         if k in proof} for _, proof in parts]
+            return rows, receipts
+        if attempt or spec.get("_cache_policy") == "refresh":
+            break
+        for i in (stale if count_ok else range(len(parts))):
+            parts[i] = fetch_query_metadata({**children[i], "_cache_policy": "refresh"})
+    raise RuntimeError("arXiv split date ranges disagree with the parent page or result count; snapshot is incomplete")
+
+
+def fetch_query_metadata(spec: dict[str, Any]):
+    from ..metadata import _cache_fresh
+
+    scope, path = query_scope(spec), query_cache_path(spec)
+    policy = spec.get("_cache_policy", "reuse")
+    payload = read_json(path, {})
+    if policy != "refresh" and CHANNEL.validate_cache(payload, spec)[0] and (policy == "only" or _cache_fresh(payload, float(spec.get("_metadata_cache_max_age_days", 7)))):
+        return payload["papers"], {**payload["receipt"], "cache_status": "hit", "cache_path": str(path)}
+    if policy == "only":
+        raise FileNotFoundError("No validated arXiv query snapshot")
+    rows, requests, seen = [], [], set()
+    offset, total, last_update, boundary = 0, None, "", False
+    while True:
+        if offset >= QUERY_PAGE_DEPTH:
+            raise RuntimeError("arXiv safe pagination depth reached before exhaustion; narrow the query")
+        sort = "lastUpdatedDate" if scope["date_field"] == "updated" else "submittedDate"
+        # A complete inventory can queue behind a slow page from another query.
+        # Bound the wait and all wire attempts for each page, including its body.
+        with bounded_request_policy(max_attempts=3, max_wait_seconds=120, wall_timeout_seconds=180):
+            page, current_total, response = _topic_page(scope["search_query"], offset, 1000, sort, timeout=120)
+        if total is not None and total != current_total:
+            raise RuntimeError("arXiv result count changed during query pagination; refresh the snapshot")
+        total = current_total
+        if offset == 0 and total > QUERY_PAGE_DEPTH and scope["date_field"] == "submitted":
+            rows, children = _split_submitted_query(spec, scope, total, page)
+            requests = [{**receipt(response), "server_total": total, "split_by": "submittedDate"}, *children]
+            offset = len(rows)
+            break
+        for row in page:
+            identifier = row["identifiers"]["arxiv_id"]
+            if identifier in seen:
+                raise RuntimeError("arXiv repeated an identity during pagination")
+            seen.add(identifier)
+            if scope["date_field"] == "updated":
+                updated = clean(row.get("updated"))
+                if not updated or (last_update and updated > last_update):
+                    raise RuntimeError("arXiv lastUpdatedDate order is missing or non-monotonic")
+                last_update = updated
+                if updated[:10] < scope["start_date"]:
+                    boundary = True
+                if scope["start_date"] <= updated[:10] <= scope["end_date"]:
+                    rows.append(row)
+            else:
+                if not scope["start_date"] <= row["published"][:10] <= scope["end_date"]:
+                    raise RuntimeError("arXiv ignored the requested submittedDate range")
+                rows.append(row)
+        requests.append({**receipt(response), "offset": offset, "count": len(page)})
+        offset += len(page)
+        if offset > total:
+            raise RuntimeError("arXiv returned more records than totalResults")
+        if boundary or offset == total:
+            break
+        if not page:
+            raise RuntimeError("arXiv empty page before declared result count")
+    exhaustion = "updated_order_crossed_start_date" if boundary else "opensearch_total_results_reached"
+    if requests and requests[0].get("split_by") == "submittedDate":
+        exhaustion = "submitted_date_partitions_reconciled"
+    proof = {"status": "complete", "scope": scope, "count": len(rows), "server_total": total, "scanned_count": offset, "coverage_scope": "query_snapshot", "snapshot_as_of": now_iso(), "exhausted": True, "truncated": False, "updated_order_verified": scope["date_field"] == "updated", "oldest_scanned_update": last_update, "exhaustion_proof": exhaustion, "requests": requests}
+    if exhaustion == "submitted_date_partitions_reconciled":
+        proof["oldest_snapshot_as_of"] = min(p.get("oldest_snapshot_as_of", p["snapshot_as_of"]) for p in requests[1:])
+    payload = {"schema_version": METADATA_SCHEMA, "query_schema": 1, "channel": ID, "scope": scope, "fetched_at": proof["snapshot_as_of"], "papers": rows, "receipt": proof}
+    if not CHANNEL.validate_cache(payload, spec)[0]:
+        raise RuntimeError("arXiv query snapshot failed validation")
+    write_json(path, payload)
+    return rows, {**proof, "cache_status": "refreshed", "cache_path": str(path)}
+
+
 CHANNEL = Channel(
     id=ID,
     kind=ID,
@@ -515,7 +809,7 @@ CHANNEL = Channel(
         schema=METADATA_SCHEMA,
         workers=1,
         cache_validator=validate_day_cache,
-        cache_path=None,
+        cache_path=query_cache_path,
         required_fields=REQUIRED_METADATA_FIELDS,
         partition_cache_path=day_cache_path,
         stage_path=page_stage_path,

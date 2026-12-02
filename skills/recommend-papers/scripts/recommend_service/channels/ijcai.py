@@ -72,7 +72,7 @@ def _accepted(html,year,url,track):
     s=BeautifulSoup(html,"html.parser"); rows=[]; seen=set(); containers=s.select(".ij-paper"); candidate_count=0
     for node in containers:
         t=node.select_one(".ij-ptitle"); title=clean(t.get_text(" ",strip=True) if t else "")
-        if not title or _key(title)=="title tbd":continue
+        if not title or _key(title)=="title tbd":raise IncompleteCatalogError("IJCAI accepted paper container has an unresolved title")
         candidate_count+=1
         if _key(title) in seen:continue
         seen.add(_key(title)); pidnode=node.select_one(".ij-pid"); pid=clean(pidnode.get_text(" ",strip=True) if pidnode else "").lstrip("#")
@@ -90,7 +90,7 @@ def fetch_metadata(spec):
         wrappers=s.select("div.paper_wrapper")
         for wrapper in wrappers:
             t=wrapper.select_one(".title"); title=clean(t.get_text(" ",strip=True) if t else "")
-            if not title or _key(title)=="title tbd":continue
+            if not title or _key(title)=="title tbd":raise IncompleteCatalogError("IJCAI proceedings paper container has an unresolved title")
             authors=wrapper.select_one(".authors"); detail=wrapper.select_one("a[href*='/proceedings/'][href]"); pdf=wrapper.find("a",string=re.compile("pdf",re.I))
             section=wrapper.find_parent(class_="section")
             track_node=section.select_one(".section_title") if section else None
@@ -148,7 +148,7 @@ def pdf_candidates(paper:dict[str,Any]):
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
-    metadata_schema=4,metadata_workers=8,pdf_workers=4,
+    metadata_schema=5,metadata_workers=8,pdf_workers=4,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,

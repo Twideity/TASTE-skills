@@ -1,7 +1,7 @@
 from __future__ import annotations
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urldefrag, urlparse
 from bs4 import BeautifulSoup
 from .base import CONFERENCE_METADATA_FIELDS
 from .fulltext_common import identity_validator
@@ -26,6 +26,23 @@ def _cache_year_validator(payload,source):
     return not invalid,{"expected_issue_year":expected,"wrong_issue_year_count":len(invalid),"wrong_issue_year_examples":invalid[:5]}
 
 def _issues(year):
+    # The official annual contents page closes the issue set in one request;
+    # OJS's paginated archive remains the fallback for older editions.
+    annual=f"https://aaai.org/proceeding/aaai-{year-1986}-{year}/"
+    declared_issue_count=None
+    try:
+        r=response(annual,timeout=30); s=BeautifulSoup(r.text,"html.parser")
+        total=re.search(r"published in\s+(\d+)\s+consecutive issues",s.get_text(" ",strip=True),re.I)
+        declared_issue_count=int(total.group(1)) if total else None
+        links={}
+        for a in s.select('a[href]'):
+            label=clean(a.get_text(" ",strip=True)); url=urldefrag(urljoin(r.url,a['href']))[0]
+            if re.search(rf"\b(?:AAAI|IAAI|EAAI)-{year%100:02d}\b",label,re.I) and urlparse(url).hostname=="ojs.aaai.org" and re.fullmatch(r"/index\.php/AAAI/issue/view/\d+/?",urlparse(url).path,re.I):
+                links.setdefault(url,label)
+        if total and len(links)==int(total.group(1)):
+            return [(label,url) for url,label in links.items()],[{**receipt(r),"declared_issue_count":int(total.group(1)),"issue_catalog":"official_annual_contents"}],len(links)
+    except Exception:
+        pass  # An independently complete OJS archive may still be available.
     archive="https://ojs.aaai.org/index.php/AAAI/issue/archive"; links=[]; receipts=[]; next_url=archive; seen_pages=set(); issue_candidates=0
     while next_url and next_url not in seen_pages:
         if len(seen_pages)>=200: raise RuntimeError("AAAI OJS archive pagination exceeded 200 pages")
@@ -44,6 +61,8 @@ def _issues(year):
             if pair not in links: links.append(pair); found+=1
         if links and not found: break
         next_link=s.select_one("a.next[href]"); next_url=urljoin(r.url,str(next_link.get("href"))) if next_link else ""
+    if declared_issue_count is not None and len(links)!=declared_issue_count:
+        raise IncompleteCatalogError(f"AAAI {year} annual contents declares {declared_issue_count} issues, archive returned {len(links)}")
     return links,receipts,issue_candidates
 def _detail(row):
     r=response(row["url"],timeout=45); s=BeautifulSoup(r.text,"html.parser")
@@ -81,7 +100,11 @@ def fetch_metadata(spec):
             rows.append(row)
     checkpointed_details(spec,rows,adapter="aaai_ojs_v2",enrich=_detail,workers=worker_count(spec,8))
     return finish(spec,rows,adapter="aaai_ojs_v2",requests=requests,proof="official_aaai_ojs_issues_exhausted_and_all_details_enriched",discovered_count=discovered_count)
-def pdf_candidates(paper:dict[str,Any]): return explicit_pdf(paper,"aaai_ojs_pdf",SOURCE)
+def pdf_candidates(paper:dict[str,Any]):
+    # OJS can start a PDF promptly but stall during the body transfer. Keep the
+    # existing overall acquisition/retry budget, with a longer read allowance
+    # for this channel only; its view URL redirects to this same download.
+    return [{**row,"timeout_seconds":120} for row in explicit_pdf(paper,"aaai_ojs_pdf",SOURCE)]
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
     metadata_schema=4,metadata_workers=8,pdf_workers=3,

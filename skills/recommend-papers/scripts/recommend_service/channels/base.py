@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..storage import METADATA_CACHE_ROOT
-from .runtime import AuthoritativeEmptyCatalog, assert_required_metadata
+from .runtime import AuthoritativeEmptyCatalog, assert_required_metadata, conference_required_fields, required_metadata_audit
 
 MetadataFetcher = Callable[[dict[str, Any]], tuple[list[dict[str, Any]], dict[str, Any]]]
 MetadataCacheValidator = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, dict[str, Any]]]
@@ -64,6 +64,8 @@ class FullTextPolicy:
     official_candidate_kinds: tuple[str, ...]
     fallback_routes: tuple[str, ...]
     allow_pmc_xml: bool
+    authenticated_attachment: Callable | None = None
+    resolve_paper: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -75,7 +77,72 @@ class FullTextCachePolicy:
 
 
 @dataclass(frozen=True)
-class Channel:
+class FullTextChannel:
+    """A PDF acquisition and cache policy, also usable without an annual catalog."""
+
+    id: str
+    fulltext: FullTextPolicy
+    fulltext_cache: FullTextCachePolicy
+
+    @property
+    def pdf_workers(self) -> int:
+        return self.fulltext.workers
+
+    @property
+    def fulltext_schema(self) -> int:
+        return self.fulltext_cache.schema
+
+    def pdf_candidates(self, paper: dict[str, Any]) -> list[dict[str, Any]]:
+        return self.fulltext.candidates(paper)
+
+    def allows_fulltext_fallback(self, route: str) -> bool:
+        return route in self.fulltext.fallback_routes
+
+    def validate_fulltext_identity(
+        self,
+        paper: dict[str, Any],
+        text: str,
+        attempt: dict[str, Any],
+        baseline_ok: bool,
+    ) -> tuple[bool, dict[str, Any]]:
+        try:
+            return self.fulltext.identity_validator(paper, text, attempt, baseline_ok)
+        except (KeyError, TypeError, ValueError) as exc:
+            return False, {
+                "channel": self.id,
+                "reason": "channel_identity_validator_error",
+                "error_type": type(exc).__name__,
+            }
+
+    def html_route_allowed(self, paper: dict[str, Any], url: str) -> tuple[bool, str]:
+        return self.fulltext.html_policy(paper, url)
+
+    def fulltext_identity(self, paper: dict[str, Any]) -> dict[str, str]:
+        identity = self.fulltext_cache.identity_builder(paper)
+        if not isinstance(identity, dict) or not identity:
+            raise ValueError(f"{self.id} did not produce a full-text cache identity")
+        return {str(key): str(value) for key, value in identity.items() if str(value)}
+
+    def fulltext_aliases(self, paper: dict[str, Any]) -> list[str]:
+        aliases = self.fulltext_cache.alias_builder(paper)
+        prefix = f"channel:{self.id}|"
+        if not aliases or any(not str(alias).startswith(prefix) for alias in aliases):
+            raise ValueError(f"{self.id} produced an invalid full-text cache alias")
+        return list(dict.fromkeys(str(alias) for alias in aliases))
+
+    def fulltext_cache_matches(
+        self,
+        paper: dict[str, Any],
+        cached_paper: dict[str, Any],
+    ) -> bool:
+        try:
+            return bool(self.fulltext_cache.matcher(paper, cached_paper))
+        except (KeyError, TypeError, ValueError):
+            return False
+
+
+@dataclass(frozen=True)
+class Channel(FullTextChannel):
     """One channel's complete acquisition ownership boundary.
 
     Channel-specific metadata, full-text and cache decisions live in the owning
@@ -83,13 +150,10 @@ class Channel:
     publish files, but it must not branch on channel names.
     """
 
-    id: str
     kind: str
     official_source: str
     paper_matcher: PaperMatcher
     metadata: MetadataPolicy
-    fulltext: FullTextPolicy
-    fulltext_cache: FullTextCachePolicy
 
     @property
     def metadata_schema(self) -> int:
@@ -100,16 +164,8 @@ class Channel:
         return self.metadata.workers
 
     @property
-    def pdf_workers(self) -> int:
-        return self.fulltext.workers
-
-    @property
     def required_metadata_fields(self) -> tuple[str, ...]:
         return self.metadata.required_fields
-
-    @property
-    def fulltext_schema(self) -> int:
-        return self.fulltext_cache.schema
 
     def metadata_cache_path(self, spec: dict[str, Any]) -> Path:
         if self.metadata.cache_path is None:
@@ -165,9 +221,10 @@ class Channel:
         attempts: list[dict[str, Any]] = []
         authoritative_empty: AuthoritativeEmptyCatalog | None = None
         exact = fetch_exact or self.metadata.fetcher
+        lookback = self.metadata.year_lookback if spec.get("latest_usable_year") is True else 0
         for year in range(
             requested_year,
-            requested_year - self.metadata.year_lookback - 1,
+            requested_year - lookback - 1,
             -1,
         ):
             if (
@@ -193,11 +250,15 @@ class Channel:
                     "message": str(exc)[:500],
                 })
                 continue
-            audit = assert_required_metadata(self.id, rows, self.metadata.required_fields)
+            fields = conference_required_fields(
+                self.metadata.required_fields, allow_metadata_gaps=spec.get("allow_metadata_gaps") is True
+            )
+            audit = assert_required_metadata(self.id, rows, fields)
+            full_audit = required_metadata_audit(rows, self.metadata.required_fields)
             receipt = dict(receipt)
             attempts.append({
                 "year": year,
-                "status": "complete",
+                "status": receipt.get("status", "complete"),
                 "count": len(rows),
                 "adapter": receipt.get("adapter"),
             })
@@ -213,6 +274,7 @@ class Channel:
                 "channel": self.id,
                 "channel_metadata_workers": self.metadata.workers,
                 "required_metadata_audit": audit,
+                "declared_metadata_audit": full_audit,
                 "track_counts": dict(sorted(Counter(
                     str(row.get("track") or "") for row in rows
                 ).items())),
@@ -231,51 +293,3 @@ class Channel:
 
     def owns_paper(self, paper: dict[str, Any]) -> bool:
         return bool(self.paper_matcher(paper))
-
-    def pdf_candidates(self, paper: dict[str, Any]) -> list[dict[str, Any]]:
-        return self.fulltext.candidates(paper)
-
-    def allows_fulltext_fallback(self, route: str) -> bool:
-        return route in self.fulltext.fallback_routes
-
-    def validate_fulltext_identity(
-        self,
-        paper: dict[str, Any],
-        text: str,
-        attempt: dict[str, Any],
-        baseline_ok: bool,
-    ) -> tuple[bool, dict[str, Any]]:
-        try:
-            return self.fulltext.identity_validator(paper, text, attempt, baseline_ok)
-        except (KeyError, TypeError, ValueError) as exc:
-            return False, {
-                "channel": self.id,
-                "reason": "channel_identity_validator_error",
-                "error_type": type(exc).__name__,
-            }
-
-    def html_route_allowed(self, paper: dict[str, Any], url: str) -> tuple[bool, str]:
-        return self.fulltext.html_policy(paper, url)
-
-    def fulltext_identity(self, paper: dict[str, Any]) -> dict[str, str]:
-        identity = self.fulltext_cache.identity_builder(paper)
-        if not isinstance(identity, dict) or not identity:
-            raise ValueError(f"{self.id} did not produce a full-text cache identity")
-        return {str(key): str(value) for key, value in identity.items() if str(value)}
-
-    def fulltext_aliases(self, paper: dict[str, Any]) -> list[str]:
-        aliases = self.fulltext_cache.alias_builder(paper)
-        prefix = f"channel:{self.id}|"
-        if not aliases or any(not str(alias).startswith(prefix) for alias in aliases):
-            raise ValueError(f"{self.id} produced an invalid full-text cache alias")
-        return list(dict.fromkeys(str(alias) for alias in aliases))
-
-    def fulltext_cache_matches(
-        self,
-        paper: dict[str, Any],
-        cached_paper: dict[str, Any],
-    ) -> bool:
-        try:
-            return bool(self.fulltext_cache.matcher(paper, cached_paper))
-        except (KeyError, TypeError, ValueError):
-            return False

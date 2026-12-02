@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,40 @@ def _read_markdown(title: str) -> str:
 
 
 class ReadingArtifactContractTests(unittest.TestCase):
+    def test_experimental_paper_does_not_need_an_invented_formula(self) -> None:
+        title = "Experimental Protein Design"
+        report = _read_markdown(title).replace("使用目标函数 $L=x$ 完成优化，并说明公式表示训练目标。", "通过实验对照测量蛋白结合能力，并记录筛选总数与成功比例。")
+        self.assertEqual(reading_artifacts.validate_read(report, title, {"abstract": "The proposed method solves the problem effectively."}), [])
+
+    def test_reader_rejects_empty_or_incomplete_structured_success(self) -> None:
+        for value in ({"read_markdown": "", "receipt": {"status": "complete"}}, {"read_markdown": "Some text", "receipt": {"status": "incomplete"}}):
+            with self.assertRaises(ValueError):
+                claude_reads._reader_output(json.dumps({"structured_output": value}))
+
+    def test_reader_stages_exact_text_and_correct_character_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            paper_dir = root / "paper"
+            paper_dir.mkdir()
+            source = root / "cache" / "long-original-path.txt"
+            source.parent.mkdir()
+            text = "Protein paper.\n正文证据。\n"
+            source.write_text(text, encoding="utf-8")
+            item = {"identity": "paper", "paper_id": "paper", "title": "Test", "source": "Science", "full_text_path": str(source), "full_text_chars": len(text) - 1, "read_path": str(paper_dir / "read.md"), "receipt_path": str(paper_dir / "read_receipt.json"), "prompt_path": str(paper_dir / "read_prompt.md")}
+
+            def run(command, **kwargs):
+                self.assertEqual((paper_dir / "source.txt").read_text(encoding="utf-8"), text)
+                self.assertIn(f"输入文本共 {len(text)} 字符", kwargs["input"])
+                self.assertIn("file_path 始终使用 `source.txt`", kwargs["input"])
+                rules = command[command.index("--allowedTools") + 1]
+                self.assertIn(f"Read(/{paper_dir}/**)", rules)
+                self.assertNotIn("bypassPermissions", command)
+                return type("Result", (), {"returncode": 0, "stderr": "", "stdout": json.dumps({"structured_output": {"read_markdown": "A nonempty result", "receipt": {"status": "complete"}}})})()
+
+            with patch.object(storage, "WORK_ROOT", root), patch.object(claude_reads.subprocess, "run", side_effect=run):
+                result = claude_reads._run_one("claude", item, 360, "")
+            self.assertEqual(result["status"], "complete")
+
     def test_section_length_limits_do_not_reject_otherwise_valid_read(self) -> None:
         title = "A Test Paper"
         errors = reading_artifacts.validate_read(
@@ -55,7 +90,7 @@ class ReadingArtifactContractTests(unittest.TestCase):
 
         self.assertEqual(errors, [])
 
-    def test_prompt_contains_exact_metadata_abstract_and_keeps_length_guidance(self) -> None:
+    def test_prompt_preserves_exact_abstract_and_question_specific_context(self) -> None:
         source_abstract = "Exact metadata abstract, including 3.14 and every stated limitation."
         item = {
             "paper_id": "arxiv_id:1234.56789",
@@ -71,13 +106,18 @@ class ReadingArtifactContractTests(unittest.TestCase):
             "receipt_path": "/tmp/read_receipt.json",
             "full_text_chars": 1000,
             "source_abstract": source_abstract,
+            "research_context": {"research_question": "Which methods work on unseen proteins?",
+                                 "subquestions": ["What is the full compute cost?"],
+                                 "output_audience": "general researchers"},
         }
 
         prompt = reading_artifacts._deep_read_prompt(item)
 
         self.assertIn(source_abstract, prompt)
-        self.assertIn("200–250 个中文字符", prompt)
-        self.assertIn("300–400 个中文字符", prompt)
+        self.assertIn("Which methods work on unseen proteins?", prompt)
+        self.assertIn("What is the full compute cost?", prompt)
+        self.assertIn("general researchers", prompt)
+        self.assertNotIn("20–150 个中文字符", prompt)
         self.assertNotIn("abstract_sentence_map", prompt)
         self.assertNotIn("source_sha256", prompt)
         self.assertNotIn("source_abstract_sha256", prompt)

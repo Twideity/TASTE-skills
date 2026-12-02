@@ -5,7 +5,7 @@ from .fulltext_common import identity_validator
 from .registration import conference_channel
 from .runtime import clean
 from .shared import explicit_pdf
-from .acm_shared import fetch_acm_venue, sigir_official_catalog
+from .acm_shared import resolve_acm_paper, fetch_acm_venue, sigir_official_catalog
 ID="sigir"; SOURCE="ACM Digital Library"
 FULLTEXT_IDENTIFIERS=("doi",); FULLTEXT_HOSTS=("dl.acm.org",)
 FULLTEXT_OFFICIAL_KINDS=("sigir_official_pdf","sigir_acm_pdf")
@@ -29,9 +29,10 @@ def pdf_candidates(paper:dict[str,Any]):
     return list({r["url"]:r for r in rows}.values())
 CHANNEL=conference_channel(
     channel_id=ID,official_source=SOURCE,metadata_fetcher=fetch_metadata,
-    metadata_schema=4,metadata_workers=1,pdf_workers=2,
+    metadata_schema=6,metadata_workers=1,pdf_workers=2,
     required_metadata_fields=REQUIRED_METADATA_FIELDS,pdf_builder=pdf_candidates,
     fulltext_identity_validator=FULLTEXT_IDENTITY_VALIDATOR,
+    fulltext_resolver=resolve_acm_paper,
     official_fulltext_candidate_kinds=FULLTEXT_OFFICIAL_KINDS,
     fulltext_fallback_routes=FULLTEXT_FALLBACK_ROUTES,
     primary_identifiers=FULLTEXT_IDENTIFIERS,official_fulltext_hosts=FULLTEXT_HOSTS,

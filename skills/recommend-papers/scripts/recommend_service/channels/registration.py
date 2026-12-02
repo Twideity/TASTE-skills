@@ -50,6 +50,7 @@ def conference_channel(
     edition_year_parity: int | None = None,
     year_lookback: int = 3,
     allow_pmc_xml: bool = False,
+    fulltext_resolver: Callable | None = None,
 ) -> Channel:
     identifiers = tuple(primary_identifiers)
     official_hosts = tuple(str(value).lower() for value in official_fulltext_hosts)
@@ -149,6 +150,7 @@ def conference_channel(
             official_candidate_kinds=official_kinds,
             fallback_routes=fallback_routes,
             allow_pmc_xml=allow_pmc_xml,
+            resolve_paper=fulltext_resolver,
         ),
         fulltext_cache=FullTextCachePolicy(
             schema=fulltext_schema,

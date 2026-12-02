@@ -60,13 +60,16 @@ def catalog_entries() -> list[dict[str, Any]]:
 
 def channel_for_spec(spec: dict[str, Any]):
     kind = canonical(spec.get("type"))
-    if kind in {"arxiv", "biorxiv"}:
+    if kind in {"arxiv", "biorxiv", "europepmc", "openreview_submissions", "journal"}:
         return get_channel(kind)
     channel_id = canonical(spec.get("venue_id") or spec.get("venue") or spec.get("name"))
     return get_channel(channel_id)
 
 
 def channel_for_paper(paper: dict[str, Any]):
+    if paper.get("channel") in ("anthology", "cvf", "pmlr"):
+        from .proceedings import CHANNELS
+        return CHANNELS[paper["channel"]]
     metadata = paper.get("metadata") if isinstance(paper.get("metadata"), dict) else {}
     candidates = (paper.get("channel"), paper.get("venue_id"), paper.get("venue"),
                   paper.get("source"), metadata.get("venue_id"), metadata.get("venue"))

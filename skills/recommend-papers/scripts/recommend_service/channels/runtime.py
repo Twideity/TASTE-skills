@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from ..http import get
+from ..http import get, concurrency_limit, service_for
 from ..storage import DATA_ROOT, read_json, write_json
 
 
@@ -90,12 +90,27 @@ def abstract_unavailable_verified(row: Any) -> bool:
     )
 
 
+def official_short_abstract_verified(row: Any) -> bool:
+    if not isinstance(row, dict):
+        return False
+    evidence=(row.get("metadata") or {}).get("official_short_abstract")
+    text=clean_abstract(row.get("abstract"))
+    return bool(isinstance(evidence, dict) and text and not _ABSTRACT_PLACEHOLDER_RE.fullmatch(text)
+                and evidence.get("source")=="arxiv_atom_summary"
+                and clean(evidence.get("value"))==text
+                and evidence.get("source_url")==row.get("url")
+                and str(row.get("url","")).startswith("https://arxiv.org/abs/")
+                and evidence.get("versioned_id")==((row.get("identifiers") or {}).get("arxiv_versioned_id"))
+                and evidence.get("versioned_id"))
+
+
 def abstract_is_available_or_verified(row: Any) -> bool:
     return bool(
         isinstance(row, dict)
         and (
             abstract_is_real(row.get("abstract"))
             or abstract_unavailable_verified(row)
+            or official_short_abstract_verified(row)
         )
     )
 
@@ -111,7 +126,7 @@ def metadata_field_present(row: dict[str, Any], field: str) -> bool:
                 break
             value = value.get(part)
         if alternative == "abstract":
-            present = abstract_is_real(value) or abstract_unavailable_verified(row)
+            present = abstract_is_available_or_verified(row)
         elif alternative == "authors":
             present = isinstance(value, list) and bool([item for item in value if clean(item)])
         elif isinstance(value, (list, dict)):
@@ -192,6 +207,23 @@ def assert_required_metadata(
             f"examples={audit['missing_required_field_examples']}"
         )
     return audit
+
+
+def conference_required_fields(
+    required_fields: tuple[str, ...], *, allow_metadata_gaps: bool = False,
+) -> tuple[str, ...]:
+    """Keep catalog identity mandatory while exposing optional evidence gaps.
+
+    This does not relax a channel's pagination/count or full-text identity checks.
+    A catalog may identify a paper whose abstract or presentation is unavailable.
+    """
+    if not allow_metadata_gaps:
+        return required_fields
+    optional = {
+        "abstract", "authors", "track", "metadata.track", "metadata.track_source",
+        "presentation_type", "metadata.presentation_type", "metadata.presentation_source",
+    }
+    return tuple(field for field in required_fields if field not in optional)
 
 
 def response(url: str, *, timeout: int = 60):
@@ -320,6 +352,7 @@ def checkpointed_details(
         row, path, checkpoint_key = item
         try:
             enrich(row)
+            row.setdefault("metadata",{}).pop("detail_error",None)
         except Exception as exc:
             row.setdefault("metadata", {})["detail_error"] = (
                 f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -343,7 +376,11 @@ def checkpointed_details(
             partial_saved += int(not complete)
 
     if pending:
-        with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(pending)))) as pool:
+        # Do not run more detail threads than the destination can serve. Waiting
+        # inside HTTP slots was consuming their 30-second budget before I/O.
+        limits=[concurrency_limit(service_for(row.get("url") or row.get("pdf_url") or "")) for row,_,_ in pending]
+        parallel=max(1,min(int(workers),len(pending),max(limits)))
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = [pool.submit(one, item) for item in pending]
             for future in as_completed(futures):
                 future.result()
@@ -385,13 +422,15 @@ def finish(
         for row in rows
         if not abstract_is_available_or_verified(row)
     ]
-    if invalid or discovered != len(rows):
+    allow_gaps = spec.get("allow_metadata_gaps") is True
+    if (invalid and not allow_gaps) or discovered != len(rows):
         raise IncompleteCatalogError(
             f"{adapter} full-metadata crawl incomplete: records={len(rows)}, "
             f"discovered={discovered}, invalid_abstracts={len(invalid)}, "
             f"examples={invalid[:5]}"
         )
-    required_fields = tuple(spec.get("_channel_required_metadata_fields") or ())
+    declared_fields = tuple(spec.get("_channel_required_metadata_fields") or ())
+    required_fields = conference_required_fields(declared_fields, allow_metadata_gaps=allow_gaps)
     if required_fields:
         assert_required_metadata(
             clean(spec.get("venue_id") or spec.get("venue")) or adapter,
@@ -405,5 +444,10 @@ def finish(
         "official_abstract_unavailable_count": sum(
             abstract_unavailable_verified(row) for row in rows
         ),
+        "metadata_complete": not invalid and (
+            not declared_fields or required_metadata_audit(rows, declared_fields)["required_metadata_complete"]
+        ),
+        "metadata_field_gaps": required_metadata_audit(rows, declared_fields)["missing_required_field_counts"],
+        "abstract_gap_count": len(invalid),
     }
     return rows, result

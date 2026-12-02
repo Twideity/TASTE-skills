@@ -1,36 +1,72 @@
-# Research modes
+# Search and read original work
 
-Choose the smallest evidence workflow that answers the current request.
+## Quick candidate search
 
-## Setting precedence
+The installed `scripts/paper_service.py` searches proceedings and scholarly indexes directly. From the installed skill directory, the following example acquires an edition and a separate Crossref search, then freezes both for offline screening.
 
-Apply settings in this order:
+```sh
+python3 scripts/paper_service.py candidates ACL:2024 --fetch --limit 1 > acl.json
+python3 scripts/paper_service.py topic --source crossref --since 2024-01-01 --until 2024-12-31 --query 'passage reranking' --limit 30 --abstracts > registry-page.json
+```
 
-1. The user's explicit instructions in the current turn.
-2. Constraints already established in the current conversation unless the user changes them.
-3. Reusable scope and evidence from a completed parent run.
-4. `defaults.json` for fields that remain unspecified.
+Pass the exact `metadata_path` from `acl.json` and the file `registry-page.json` to `pool INPUT... --output papers.json`. The first input contains the whole fetched edition even though the preview shows one title. The second contains one ranked page. Follow its `next_cursor` for further pages and include the saved pages in the pool. Use other terms and sources appropriate to the research question.
 
-Defaults are fallbacks, not minimums. The user may independently change counts, channels, dates, categories, cache policy, reading backend, stopping stage, scoring priorities, output language, and final format.
+| Source | How to search and interpret coverage |
+|---|---|
+| Local conference editions | `catalog` lists supported conference IDs and their catalog sources. Use `candidates VENUE:YEAR --fetch` to reuse a verified edition within the cache lifetime or refresh it from the bundled adapter. Omit `--fetch` to read a verified local edition offline regardless of age. Check `fetched_at`, `inventory_status`, `coverage_scope` and any field gaps. A verified secondary index with uncertain publisher coverage yields a separate partial inventory. If access fails, record the edition as unsearched and check whether a publisher volume below covers the intended track. Use the returned `metadata_path` for offline screening. |
+| PMLR conference and workshop volumes | Pass a volume URL from the [publisher’s directory](https://proceedings.mlr.press/) to `candidates`. It checks the volume’s paper links against its bulk bibliography and saves abstracts for offline screening. Use the returned `metadata_path` with `pool`. Dates describe the proceedings; check for earlier public versions. Read other PMLR originals via their paper pages and PDF links. |
+| ACL Anthology events and volumes | `candidates https://aclanthology.org/volumes/YEAR.VENUE-VOLUME/` saves an [official volume](https://aclanthology.org/venues/) with declared PDFs, checksums and attachments. Pass an official event URL such as `https://aclanthology.org/events/naacl-2025/` to include all volumes listed for that meeting. The saved inventory identifies each volume, lists any missing abstracts and reports gaps against the official counts. |
+| CVF proceedings | Check the [CVF directory](https://openaccess.thecvf.com/menu) for separately listed Findings and workshops. Pass a modern CVPR, ICCV or WACV volume URL to `candidates`. For workshops select the individual workshop. For abstract screening use `candidates https://openaccess.thecvf.com/CVPR2026_findings --abstracts`. This reads the official paper pages for the whole volume before ranking or filtering. Rerun the same command to resume missing details. Screen the returned `metadata_path` offline and check `missing_abstract_count`. Omit `--abstracts` for the title and author index, or pass one paper URL for its abstract, PDF and supplement. |
+| Recent arXiv announcements | `announcements cs.CL --since START --until END` saves the new and cross-listed papers on arXiv’s [last five listing dates](https://arxiv.org/list/cs.CL/recent). Repeat for relevant categories. Screen the returned `metadata_path` with `candidates --first` and check `coverage_notices` for dates outside the listing or missing abstracts. When an abstract comes from an exact DataCite DOI lookup, `abstract_source` identifies the deposit and its recorded version when available. Announcement dates can be weeks after submission. For historical checks, the arXiv DOI record in DataCite can provide a v1 `Available` month; report its precision and check earlier public sources. A cross-list can concern an older paper. For newly reported results in revised papers, add `--replacements` to screen the [latest daily listing](https://arxiv.org/list/cs.CL/new). When HTML lacks a version link, the service can use a versioned RSS identifier after matching the category listing. Use the version pair to [locate the changed evidence](#compare-adjacent-arxiv-versions). |
+| arXiv and Europe PMC | `topic --source SOURCE --since START --until END --query 'NATIVE_QUERY'` saves the matched inventory. Check the receipt for pagination, date semantics and gaps. A large arXiv submitted-date query may combine snapshots taken at different times. `--sample recent` or `--sample relevance` on arXiv previews one page. |
+| DataCite's arXiv deposits | For a broad search use `topic --source datacite-arxiv --phrase-words --since START --until END --query '(ti:"transfer learning" OR abs:"domain shift") AND abs:evaluat*'`. Combine `ti:`, `abs:` and exact `cat:` clauses with AND/OR and parentheses. A trailing `*` matches word prefixes. With `--phrase-words`, all words in a quoted phrase may occur in any order within the same field; extra candidates carry `query_match: words_only`. Omit the flag for literal phrases. Supported native arXiv queries can fall back to this index on transient failure. The receipt identifies the service used. |
+| Crossref | `topic --source crossref --since START --until END --query 'PLAIN WORDS' --abstracts` returns one ranked page of publisher deposits with their recorded bylines. For a promising record missing its abstract, check the DOI landing page or official proceedings. Continue with the same query, dates and page size using `--cursor NEXT_CURSOR`. The registry total counts matches to the query. |
 
-Treat an explicit no-Claude instruction as conversation state unless the user limits it to the current turn. Record `reading_preference: codex_fast`, `user_disabled_claude: true`, and the matching `reading_preference_scope`; retain that choice until the user explicitly re-enables Claude. Treat temporary Claude unavailability as operational state, not a lasting user preference.
+If TASTE MCP is connected, its cached collections offer another search route. `list_sources` lists available partitions, `get_metadata` pages a bounded inventory and `search_papers` searches across selected sources. Words within one query alternative must all match. Check per-source contributions and pagination. Use `get_papers` with the returned `mcp_id` when an abstract excerpt is truncated. Use the local `identity` for screening decisions. Check `official_paper_url` and the originals when a source reports a title variant or a different publication status.
 
-## Modes
+## Screening saved results
 
-- `comprehensive`: Run an end-to-end literature review. When the user supplied neither time nor channels, use the complete default scope and default 100/20 counts.
-- `focused`: Answer a bounded question with only justified channels, dates, counts, and stages.
-- `incremental`: Extend or challenge a completed result. Create a child run, inspect the parent artifacts, and acquire only evidence needed for the new gap.
-- `metadata_only`: Discover terminology, authors, venues, candidates, or trends without full-text claims. Stop after metadata or shortlist.
+Web search can return a relevant experiment in a snippet even when the paper title looks unrelated. Save such leads alongside the index exports while searching. `pool` accepts a file of the form `{"source":"scholarly web search","papers":[{"title":"…","url":"…","abstract_excerpt":"…"}]}`. Use the observed URL and wording. Omit an unavailable excerpt. `candidates --screen` keeps these records visible while you locate the original. If only the indexed pool was screened, report its scope.
 
-Reuse an existing validated run when it already answers the follow-up. Continue an `active` run only when its scope is unchanged. A run blocked by metadata acquisition, metadata reuse, or source coverage requires a new run; a reading-validation block may receive only the one same-run `--only-failed` repair defined in `service-contract.md`. Before reuse, confirm that every source receipt satisfies the current channel contract, including any channel-specific selection or exhaustion evidence. Create a child run when the question, corpus, date range, or ranking objective materially changes; never overwrite a completed parent.
+`pool SEARCH1.json SEARCH2.json --output papers.json` requires a new destination. A complete topic receipt can expand to its verified snapshot. Filtered and ranked pages keep their original scope. The pool reports each input's new and shared records. Identical DataCite records for a confirmed arXiv version share one screening decision when queries differ only in how they matched. A literal hit takes precedence on the pooled paper. Each input's `words_only_input_rows` lists its one-based positions marked `words_only`, when present. Source and version differences remain independently screenable.
 
-## Evidence stages
+`candidates papers.json --first "method" "synonym" --first "condition"` orders all records by how many groups match. `priority_bands` gives the page offsets for each band. Use `--match` for a strict filter. `--prior OLD.json` puts new records and changes to a paper’s version, publication status or corrections ahead of unchanged records; prior retrieval alone supplies no screening decision.
 
-Valid endpoints are `metadata`, `shortlist`, `fulltext`, `reading`, and `recommendation`.
+For direct reading, `--screen` displays one compact page; `next_offset` continues the same view. To divide the work between readers, pass `--screen review.jsonl` and read the returned inclusive line ranges, for example with `sed -n '1,7p' review.jsonl`. The new file contains the whole ordered view unless an offset or limit is explicit. Each physical line carries the original identity, complete available abstract and material status flags. Excerpts and missing abstracts are labelled. The reported line ranges target 12,000 UTF-8 bytes; a single longer abstract occupies its own range. Read each range directly or give disjoint ranges to available readers. The original inventory retains full metadata.
 
-- Use metadata for landscape, terminology, and candidate discovery; label the evidence level.
-- Acquire full text for method, experiment, limitation, or comparison claims not supported by abstracts.
-- Reuse a validated read for the same paper and rescore it for the new objective when appropriate.
-- Run final ranking only when the user asks for selection, comparison, recommendation, or synthesis.
+Append one JSON object with `identity`, `decision` and `reason` per line to a decisions file ending in `.jsonl`. Multiple readers can use separate files. Pass the files to `--remaining` or `--follow-up` for the same question and frozen inventory. JSON files in the original format also work:
 
-Keep the research question, selected scope, rationale, targets, reading preference, and endpoint explicit in every plan. Distinguish metadata evidence, full-text reported evidence, and Codex inference, and preserve uncertainty and missing evidence in the answer.
+```json
+{"selections":[{"identity":"ID shown on the candidate","decision":"read","reason":"Includes the comparison requested by the user."}]}
+```
+
+Use `read` to select an original, `defer` for an unresolved lead and `exclude` for a supported scope mismatch. `--deferred` shows only open leads, including their reasons. If the original changes a decision or its reason, append its identity, new `read` or `exclude` decision, evidence in `reason`, and the previous decision in `resolves` (for example `"resolves":"defer"` or `"resolves":"exclude"`). Supply initial files before updates. Unmarked duplicates and updates to the wrong prior decision are rejected. The follow-up view searches reasons as well as titles and abstracts. On an unchanged view follow `next_offset`; after adding decisions resume the remainder at offset zero.
+
+## Compare adjacent arXiv versions
+
+Use the announced `arxiv_versioned_id` and its `previous_versioned_id`. Save `originals --layout OLD_ID NEW_ID > pair.json` and check that the returned IDs match the requested versions of the same paper, older first and consecutive. If either original is unavailable, report the comparison gap.
+
+Compare the extracted texts before choosing any search terms.
+
+```sh
+old_text=$(jq -er '.items[0].text_path' pair.json)
+new_text=$(jq -er '.items[1].text_path' pair.json)
+git diff --no-index --no-color -b -U1 -- "$old_text" "$new_text" > revision.diff
+rg -n '^@@' revision.diff
+sed -n '1,120p' revision.diff
+```
+
+Exit 1 from Git means the texts differ. Each `@@` gives ranges in the old and new texts. Continue at lines 121–240 and onward, including removed lines. For a major rewrite, use the two `skim` section and exhibit inventories to navigate additions, deletions and moved tables. Check each candidate change in the pinned originals. Use `trace PATH.pdf "phrase"` with wording from each side for physical page numbers, or find the measurements in the page-labelled `layout_text_path` copies. Table numbers can move or be reused. Match the experiment, conditions and column headers, then cite the version and page or fragment for the measurements on each side. Inspect the original plots or image-only tables when their values matter, even when the captions match.
+
+## Originals, references and releases
+
+| Available material | Next operation |
+|---|---|
+| arXiv paper | `skim ID [ID ...] --focus "condition" "outcome"` samples body sections and indexes exhibit captions. For each phrase, it also shows the first additional matching body and appendix passages and a matching table row when available. A table covering more of the requested phrases takes precedence. The sample preserves marked header levels from its grid. Open the full table for other conditions and unmarked labels. `skim IDvN --check-status` checks the official version and withdrawal history. If arXiv has no HTML, the service checks the version history and returns the verified PDF and its extracted text when available. With `--focus`, `pdf_focus` lists physical pages matching any phrase, including references. Open those pages to check context. A pinned HTML copy can support offline reading; a latest-version or status lookup contacts the source. |
+| Table, passage or plot | `trace ID "phrase"` finds passages and linked exhibits. `trace ID --table` lists captions; add table numbers to open them. `trace ID "label A" "label B" --table` finds those terms in the same rendered grid. A returned exhibit URL opens that exhibit. Inspect the original for figures, image-only tables and ambiguous captions. |
+| Downloaded papers | Search extracted texts for how the experiment was performed using `rg -il`. `trace PATH.pdf "phrase"` locates matching blocks, links and physical pages. Check the page to distinguish a result from a reference. `originals --layout ID_OR_URL` retrieves PDFs and page-labelled text for arXiv, PMLR, modern ACL Anthology and CVF paper pages. A journal DOI or Europe PMC record URL also works. If only JATS XML is available, read its full text without PDF page numbers. Add `--attachments` for the pinned arXiv ancillary directory, supported proceedings supplements or the paper’s PMC deposit. Check the reported file types, versions and coverage. Supply `--inventory METADATA_PATH` to reuse known versioned arXiv metadata. |
+| Cited work or later studies | `trace ID --table 2 --references > cited.json` exports citations from that table. Use a passage phrase instead, or omit filters for all marked references. Entries point to the citing locations; verify the referenced work before using its findings. `neighbors --source semantic-scholar --id ID > citing.json` returns later papers indexed as citing an arXiv ID, DOI or Semantic Scholar paper ID. Both outputs feed `candidates` or `pool`. Date filters on the citation index can miss misdated or undated work. For a manageable list, inspect the originals for first release. |
+| Known OpenReview submission | `submission NOTE_ID_OR_FORUM_URL [NOTE ...]` checks current public API-v2 submissions. Use the case-sensitive `identifiers.openreview_id` from the candidate or the official forum URL. Compare its exact PDF attachment path with the version previously read. It returns the venue's status and any public reply from this paper's decision invitation. Author comments can point to a different venue or version. Use `note_first_public_at` to date public availability on this forum and `venue_marked_accepted_at` for the venue's acceptance timestamp. A note modification can include metadata edits. [OpenReview date definitions](https://docs.openreview.net/reference/api-v2/entities/note/fields) |
+| Publication or artifact | `publication --title "…" --author "Given Family"` checks five ranked Crossref records. For a missed or retitled work, follow the preprint’s DOI, journal reference or author comments to check the official proceedings or publisher. `releases ID [ID ...]` lists model repositories tagged with an arXiv ID; `--kind datasets` looks for datasets. Check the actual owner, revision and files, and search the team or project page for untagged releases. |
+
+For saved workflows and prior reading notes see the [managed run contract](service-contract.md). Detailed edition boundaries are in [channel contracts](channel-contracts.md), and public notes have their own [submission scope](submissions.md).
